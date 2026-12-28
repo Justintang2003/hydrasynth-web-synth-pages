@@ -1495,6 +1495,16 @@ class Env {
         const d = Math.max(0.0005, dec)
         if (this.t >= d) {
           this.t -= d
+          this.level = sus
+          // Free Run pendingRelease must win over loop: a note released during D/A/H/D
+          // completes the current Decay then enters Release instead of re-attacking.
+          if (this.pendingRelease) {
+            this.pendingRelease = false
+            this.phase = 'release'
+            this.t = 0
+            this.relStart = this.level
+            return envQuant(clamp(this.level, 0, 1), quant)
+          }
           if (loop > 0) {
             this.loopCount++
             const target = loop >= 50 ? Infinity : loop + 1
@@ -1504,14 +1514,6 @@ class Env {
               this.level = 0
               continue
             }
-          }
-          this.level = sus
-          if (this.pendingRelease) {
-            this.pendingRelease = false
-            this.phase = 'release'
-            this.t = 0
-            this.relStart = this.level
-            return envQuant(clamp(this.level, 0, 1), quant)
           }
           this.phase = 'sustain'
           continue
@@ -2822,6 +2824,12 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     env.trigger(fromZero, fromZero ? 0 : cur)
   }
 
+  /** LFO-clock env re-triggers only while the voice is still gated (key, CC64 Sustain, or Sostenuto).
+   *  Released voices (including Free Run pendingRelease tails) must finish their Release, not restart. */
+  lfoEnvRetriggerAllowed(v) {
+    return v.held || v.sustained || v.sostenuto
+  }
+
   triggerEnvsBySource(v, source, fresh = true) {
     const polyMode = Math.round(this.p('voicepolyphony', 0))
     for (let i = 0; i < 5; i++) {
@@ -3671,7 +3679,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           if (!spec.oneShot && Math.floor(this.globLfoPhase[i]) > prevFloor) {
             this.globLfoSh[i] = Math.random() * 2 - 1
             for (const v of this.voices) {
-              if (v.active) this.triggerEnvsBySource(v, 2 + i, true)
+              if (v.active && this.lfoEnvRetriggerAllowed(v)) this.triggerEnvsBySource(v, 2 + i, true)
             }
           }
           if (inDelay) {
@@ -3807,7 +3815,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         }
         if (!spec.oneShot && Math.floor(v.lfoPhase[i]) > prevFloor) {
           v.lfoSh[i] = Math.random() * 2 - 1
-          this.triggerEnvsBySource(v, 2 + i, true)
+          if (this.lfoEnvRetriggerAllowed(v)) this.triggerEnvsBySource(v, 2 + i, true)
         }
         if (inDelay) {
           v.lfoVals[i] = 0
