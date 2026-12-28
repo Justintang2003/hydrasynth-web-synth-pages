@@ -1,6 +1,6 @@
 // Standalone Hydrasynth-inspired polyphonic AudioWorklet DSP synthesizer engine (v2).
 // Implements ALL major modules in real time inside the dedicated AudioWorklet thread:
-//   - 8 voices (Poly / Mono / Lo / Hi / TRUE multi-voice Unison with detune & stereo spread + Glide + Analog Feel)
+//   - 8-voice hardware default / 16-voice extended pool (Poly / Mono / Lo / Hi / TRUE multi-voice Unison with detune & stereo spread + Glide + Analog Feel)
 //   - OSC 1–3 (Real 219 Hydrasynth single-cycle wavetables via public/wave-cycles.json + polyBLEP fallback,
 //              WaveScan 8-slot smooth interpolation, Semi, Cent, Keytrack, Bit Reduction)
 //   - Mutants 1–4 (All 8 modes + real cross-source FM-Linear & Osc Sync: Sine/Tri/Osc1-3/Ring/Noise/Mutant1-4)
@@ -20,7 +20,8 @@
 
 const TWO_PI = Math.PI * 2
 const CTRL_BLOCK = 32 // modulation evaluation every 32 samples (~0.67 ms @ 48 kHz)
-const MAX_VOICES = 8
+const HW_VOICES = 8 // DR hardware voice count: default limit, Unison ceiling, pan law span
+const MAX_VOICES = 16 // preallocated voice pool (runtime limit = this.voiceLimit, default HW_VOICES)
 
 // Exact beat multipliers matching generated.ts DISPLAY_TABLES[6], [10], [18]
 // DISPLAY_TABLES[6] (Delay, 21 entries): '1/64 T' .. '1/1 D'
@@ -132,6 +133,17 @@ function quantizeLfoValue(v, qIndex) {
 function curveAt(x, curve) {
   const c = Number.isFinite(curve) ? curve : 64
   const a = -(c - 64) / 8.5
+  if (Math.abs(a) < 1e-3) return x
+  return (Math.exp(a * x) - 1) / (Math.exp(a) - 1)
+}
+
+// DSP 9D (Batch 9B F082 Env1 probes + diag-12/old24 regression):
+// Attack-only curve slope scale keeps Decay (decayCurveAt) and Release (curveAt) bit-exact.
+// Neutral c=64 stays linear (a=0). Paired with future ENV_TIME_ATTACK_TABLE (~1.5x) calibration.
+const ENV_ATK_CURVE_SCALE = 0.4
+function attackCurveAt(x, curve) {
+  const c = Number.isFinite(curve) ? curve : 64
+  const a = (-(c - 64) / 8.5) * ENV_ATK_CURVE_SCALE
   if (Math.abs(a) < 1e-3) return x
   return (Math.exp(a * x) - 1) / (Math.exp(a) - 1)
 }
@@ -539,27 +551,34 @@ function keytrackSemisPerOctave(raw) {
   return clamp(((Number.isFinite(raw) ? raw : 512) - 512) / 256, -2, 2)
 }
 
-// Osc Bit Reduction (offline formula aligned to CHOICE_TABLES[21]):
+// Osc Bit Reduction (aligned to CHOICE_TABLES[21] + Batch 9B H128 HW capture):
 //   [0:"Off", 1:"16", 2:"12", 3:"10", 4:"9", 5:"8", 6:"7", 7:"6", 8:"5", 9:"4", 10:"3", 11:"2"]
-// Signed [-1, +1] half-range steps 2^(bits-1); Off (bit===0) is a strict pass-through.
-// Pending H128 HW capture: round vs trunc, Mutant ordering (pre/post Mutant), DC offset, level scaling.
+// Hardware uses a mid-riser quantizer with ~4.1x headroom (step = H / 2^(bits-1)) and maps
+// exact/near-zero plateaus (e.g. PW-Orig wet=1024) to the lower riser via a small bias (0.01).
+// Off (bit===0) is a strict pass-through. Quantization runs post-Mutant on osc0/osc1.
 const BIT_REDUX_HALF_STEPS = [0, 32768, 2048, 512, 256, 128, 64, 32, 16, 8, 4, 2]
+const BIT_REDUX_HEADROOM = 4.1
+const BIT_REDUX_ZERO_BIAS = 0.01
 function applyBitReduction(x, bit) {
   const b = clamp(Math.round(bit), 0, 11)
   if (b === 0) return x
   const half = BIT_REDUX_HALF_STEPS[b]
-  return Math.round(x * half) / half
+  const step = BIT_REDUX_HEADROOM / half
+  return (Math.floor((x - BIT_REDUX_ZERO_BIAS) / step) + 0.5) * step
 }
 
 // Voice stereo positions (Manual p.76): Rotate/Random spread voices linearly L->R;
 // Alter alternates outward from center (V1 center/left-of-center, V2 right, V3 further left...).
 function voicePanPos(idx, stereoMode) {
-  const n = MAX_VOICES - 1
+  // Always normalize over the hardware 8-voice pan span; extended voices 8..15 reuse 0..7's
+  // exact pan positions so 8V output and diag/old baselines stay bit-identical.
+  const p = idx % HW_VOICES
+  const n = HW_VOICES - 1
   if (Math.round(stereoMode) === 1) {
-    const mag = (2 * Math.floor(idx / 2) + 1) / n
-    return (idx & 1) ? mag : -mag
+    const mag = (2 * Math.floor(p / 2) + 1) / n
+    return (p & 1) ? mag : -mag
   }
-  return (idx / n) * 2 - 1
+  return (p / n) * 2 - 1
 }
 
 // Asymmetric soft clipper (diode-ish, for MS-20 / Steiner-Parker character)
@@ -838,6 +857,74 @@ const LFO_KEYS = [1, 2, 3, 4, 5].map((l) => {
   }
 })
 const ARP_DIV_BEATS = [4, 2, 1, 0.5, 0.25, 0.125, 8 / 3, 4 / 3, 2 / 3, 1 / 3, 1 / 6, 1 / 12]
+// Hardware-captured Hydrasynth DR Arp Phrases 1..64 (scripts/ab-bench/out/arp-phrases-hw.json).
+// Entry: [steps (16|32), [[startStep, lenSteps, semi], ...]]; 0-indexed by (arpphrase - 1).
+const ARP_PHRASES = [
+  [32, [[0,2,0],[3,2,0],[6,1,0],[8,5.5,0],[14,1,0],[16,2,0],[19,2,0],[22,1,0],[24,3,1],[27,3,1],[30,2,-2]]], // P01
+  [16, [[0,3,-12],[3,1,-5],[6,2,-2],[8,3,0],[11,1,-2],[14,2,-5]]], // P02
+  [16, [[0,1,-12],[1,1,-5],[2,1,-2],[3,1,3],[4,1,5],[5,1,10],[6,1,5],[7,1,3],[8,1,-12],[9,1,-5],[10,1,-2],[11,1,3],[12,1,5],[13,1,-2],[14,1,10],[15,1,3]]], // P03
+  [16, [[0,2,0],[2,1,5],[3,1,7],[4,1,12],[5,1,7],[6,1,5],[7,1,0],[8,2,3],[10,1,5],[11,1,7],[12,1,10],[13,1,7],[14,1,5],[15,1,3]]], // P04
+  [16, [[0,2,0],[2,1,12],[4,1,0],[5,1,10],[7,1,0],[8,1,12],[9,1,7],[10,1,0],[11,1,0],[12,1,10],[13,1,0],[14,1,12]]], // P05
+  [16, [[0,2,0],[2,1,-5],[3,1,-5],[4,2,-2],[6,2,0],[8,2,0],[10,1,-5],[11,1,-5],[12,2,-2],[14,2,0]]], // P06
+  [16, [[0,1,-12],[1,1,0],[2,1,0],[3,1,0],[4,2,1],[6,1,0],[7,1,0],[8,1,0],[9,1,0],[10,1,0],[11,1,0],[12,1,1],[13,1,1],[14,1,0],[15,1,0]]], // P07
+  [16, [[0,1,0],[1,1,7],[2,1,8],[3,1,12],[4,1,15],[5,1,12],[6,1,12],[7,1,8],[9,1,8],[10,1,7],[11,1,7],[12,1,3],[13,1,3],[14,1,7],[15,1,7]]], // P08
+  [32, [[0,1,0],[2,1,0],[4,1,0],[6,1,12],[7,1,0],[9,1,0],[10,1,0],[12,1,0],[14,1,8],[15,1,7],[16,1,0],[18,1,0],[20,1,0],[22,1,0],[23,1,12],[25,1,0],[26,1,0],[28,1,0],[30,1,10],[31,1,12]]], // P09
+  [16, [[0,1,0],[1,1,10],[2,1,12],[3,1,0],[4,1,10],[5,1,12],[6,1,0],[7,1,10],[8,1,12],[9,1,0],[10,1,10],[11,1,12],[12,1,0],[13,1,10],[14,1,7],[15,1,0]]], // P10
+  [16, [[0,1,0],[1,1,-12],[2,1,-12],[3,1,-2],[4,1,0],[6,1,-12],[7,1,0],[9,1,1],[11,1,1],[12,1,1],[13,1,-12],[14,1,3]]], // P11
+  [32, [[0,1,0],[1,1,0],[2,1,0],[3,1,0],[5,1,0],[6,1,0],[7,1,0],[8,1,0],[9,1,0],[10,1,0],[12,1,0],[14,1,7],[16,1,1],[17,1,1],[18,1,1],[19,1,1],[21,1,1],[22,1,1],[23,1,1],[24,1,1],[25,1,1],[26,1,1],[28,1,3],[30,1,5]]], // P12
+  [16, [[0,1,0],[2,1,5],[4,1,3],[5,1,0],[7,1,7],[8,1,3],[10,1,10],[12,1,12],[13,1,7],[15,1,-2]]], // P13
+  [32, [[0,1,0],[2,1,0],[3,1,0],[4,1,0],[6,1,0],[7,1,0],[8,1,0],[9,1,0],[10,1,0],[11,1,0],[12,1,7],[14,1,7],[16,1,3],[17,1,3],[18,1,3],[20,1,3],[22,1,3],[23,1,3],[24,1,3],[25,1,3],[26,1,3],[27,1,3],[28,1,10],[30,1,10]]], // P14
+  [16, [[0,1,0],[1,1,7],[2,1,10],[3,1,14],[4,1,15],[5,1,14],[6,1,10],[7,1,7]]], // P15
+  [16, [[0,1,12],[1,1,0],[2,1,4],[3,1,0],[4,1,7],[5,1,0],[6,1,4],[7,1,0]]], // P16
+  [32, [[0,1,0],[1,2,7],[3,1,8],[4,3,7],[9,2,7],[11,1,7],[12,1,19],[14,1,7],[16,1,0],[17,2,7],[19,1,8],[20,3,7],[25,2,7],[27,1,7],[28,1,15],[30,1,12]]], // P17
+  [16, [[0,1,0],[3,1,0],[6,1,0],[10,1,3],[12,1,3],[14,1,1]]], // P18
+  [16, [[0,1,0],[1,1,12],[2,1,15],[3,1,17],[4,1,0],[5,1,12],[6,1,14],[7,1,15],[8,1,0],[9,1,7],[10,1,10],[11,1,12],[12,1,0],[13,1,0],[14,1,7],[15,1,8]]], // P19
+  [16, [[0,1,-12],[1,1,-5],[2,1,3],[3,1,5],[4,1,8],[5,1,7],[6,1,3],[7,1,5],[8,1,2],[9,1,3],[10,1,0],[11,1,2],[12,1,-2],[13,1,-5],[14,1,-2],[15,1,0]]], // P20
+  [32, [[0,1,0],[3,1,12],[5,1,0],[6,1,13],[8,1,0],[10,1,12],[12,1,10],[13,1,12],[14,1,-2],[15,1,0],[16,1,0],[19,1,12],[21,1,0],[22,1,13],[24,1,0],[25,1,0],[26,1,12],[28,1,16],[29,1,0],[30,1,12]]], // P21
+  [16, [[0,1,0],[2,1,12],[4,1,0],[5,1,14],[7,1,0],[8,1,15],[10,1,0],[11,1,14],[13,1,0],[14,1,12]]], // P22
+  [16, [[0,1,0],[1,1,0],[2,1,12],[3,1,0],[4,1,15],[5,1,0],[6,1,14],[7,1,0],[8,1,15],[9,1,0],[10,1,17],[11,1,0],[12,1,15],[13,1,0],[14,1,14],[15,1,0]]], // P23
+  [16, [[0,1,0],[2,0.5,0],[3,0.5,0],[5,0.5,0],[7,0.5,-4],[9,0.5,-4],[11,0.5,-2],[13,0.5,-2],[14,0.5,-2]]], // P24
+  [16, [[0,2,0],[4,1,0],[6,1,0],[7,1,12],[8,1,0],[10,1,0],[11,1,0],[13,1,0],[14,2,0]]], // P25
+  [16, [[0,1,0],[1,1,0],[2,1,12],[3,1,0],[4,1,14],[5,1,0],[6,1,17],[7,1,0],[8,1,16],[9,1,0],[10,1,12],[11,1,0],[12,1,14],[13,1,0],[14,1,7],[15,1,0]]], // P26
+  [32, [[0,1,0],[3,1,3],[6,1,5],[8,1,6],[10,1,5],[12,1,3],[13,1,0],[16,1,0],[19,1,12],[22,1,5],[24,1,6],[25,1,5],[26,1,3],[27,1,0],[28,1,-2],[29,1,0]]], // P27
+  [32, [[0,1,0],[1,1,0],[2,1,0],[4,1,0],[6,1,0],[7,1,0],[8,1,-1],[9,1,-1],[10,1,-1],[12,1,-1],[14,1,-1],[15,1,-1],[16,1,-2],[17,1,-2],[18,1,-2],[19,1,-2],[20,1,-2],[22,1,-2],[23,1,-2],[24,1,-3],[26,1,-3],[28,1,-3],[30,1,-3]]], // P28
+  [16, [[0,1,0],[2,1,4],[4,1,5],[5,1,4],[7,1,0],[9,1,12],[11,1,12],[12,1,12],[14,1,12],[15,1,7]]], // P29
+  [16, [[0,1,0],[1,1,-3],[2,1,-5],[3,1,-8],[4,1,-3],[5,1,-5],[6,1,-8],[7,1,-12]]], // P30
+  [16, [[0,1,0],[1,1,4],[2,1,7],[3,1,0],[4,1,12],[5,1,7],[6,1,4],[7,1,0]]], // P31
+  [32, [[0,1,0],[1,1,-12],[2,1,-12],[3,1,-2],[5,1,-12],[6,1,0],[8,1,-12],[9,1,-12],[10,1,-2],[11,1,-12],[12,1,3],[14,1,4],[16,1,5],[17,1,-7],[18,1,-7],[19,1,3],[21,1,-7],[22,1,5],[24,1,-7],[25,1,-7],[26,1,6],[27,1,-7],[28,1,5],[30,1,3]]], // P32
+  [32, [[0,1,0],[1,1,0],[2,1,12],[3,1,0],[4,1,12],[5,1,0],[6,1,0],[7,1,13],[8,1,0],[9,1,0],[10,1,12],[11,1,10],[12,1,0],[13,1,0],[14,1,7],[15,1,0],[16,1,0],[17,1,0],[18,1,12],[19,1,0],[20,1,12],[21,1,0],[22,1,0],[23,1,13],[24,1,12],[25,1,0],[26,1,24],[27,1,0],[28,1,0],[29,1,7],[30,1,0],[31,1,0]]], // P33
+  [16, [[0,1,0],[1,1,0],[2,1,3],[4,1,5],[7,1,0],[9,1,0],[10,1,3],[12,1,5]]], // P34
+  [16, [[0,1,0],[1,1,0],[2,1,4],[3,1,4],[4,1,7],[5,1,7],[6,1,12],[7,1,12]]], // P35
+  [16, [[0,1,0],[1,1,6],[2,1,11],[3,1,16],[4,1,18],[5,1,16],[6,1,11],[7,1,6]]], // P36
+  [16, [[0,1,0],[2,1,-2],[3,1,0],[5,1,-12],[7,1,-12],[8,1,0],[10,1,-2],[11,1,0],[13,1,3],[14,1,0],[15,1,-2]]], // P37
+  [16, [[0,1,0],[2,1,0],[3,1,0],[4,1,12],[5,1,0],[7,1,0],[9,1,10],[10,1,0],[11,1,10],[12,1,8],[14,1,7],[15,1,0]]], // P38
+  [16, [[0,1,0],[3,1,-5],[6,1,0],[8,1,1],[11,1,-4],[14,1,1]]], // P39
+  [16, [[0,1,0],[1,1,3],[2,1,7],[3,1,8],[4,1,7],[5,1,3],[6,1,0],[7,1,3]]], // P40
+  [16, [[0,1,-12],[1,1,-12],[2,1,0],[3,1,-2],[4,1,0],[5,1,-12],[6,1,-2],[7,1,0],[8,1,-12],[9,1,-12],[10,1,0],[11,1,-2],[12,1,3],[13,1,2],[14,1,-2],[15,1,0]]], // P41
+  [16, [[0,1,0],[2,1,-2],[4,1,-12],[5,1,0],[7,1,-12],[8,1,-5],[10,1,-2],[12,1,-12],[13,1,0],[14,1,-5],[15,1,-12]]], // P42
+  [16, [[0,1,0],[2,1,15],[3,1,14],[4,1,10],[5,1,12],[6,1,7],[7,1,5],[8,1,12],[9,1,0],[10,1,3],[11,1,7],[12,1,8],[13,1,7],[14,1,3],[15,1,5]]], // P43
+  [16, [[0,1,-12],[1,1,0],[2,1,0],[3,1,-12],[4,1,0],[5,1,-12],[6,1,-2],[7,1,0],[8,1,-12],[9,1,0],[10,1,0],[11,1,0],[12,1,-12],[13,1,3],[14,1,3],[15,1,4]]], // P44
+  [16, [[0,1,0],[3,1,0],[11,1,0],[12,1,12],[14,1,19]]], // P45
+  [16, [[0,1,0],[1,1,9],[2,1,7],[3,1,9],[4,1,5],[5,1,7],[6,1,4],[7,1,5]]], // P46
+  [32, [[0,2,-12],[2,1,4],[3,1,4],[6,1,5],[8,1,4],[11,1,0],[14,2,-12],[16,2,-12],[18,1,4],[19,1,4],[22,1,5],[24,4,4]]], // P47
+  [16, [[0,1,0],[1,1,0],[2,1,-12],[3,1,2],[5,1,-12],[6,1,0],[8,1,3],[9,1,3],[10,1,-12],[11,1,5],[13,1,-12],[14,1,3]]], // P48
+  [16, [[0,1,0],[1,1,5],[2,1,7],[3,1,8],[5,2,7],[7,1,5]]], // P49
+  [16, [[0,1,0],[1,1,5],[2,1,9],[3,1,9],[4,1,12],[5,1,17],[6,1,21],[7,1,17],[8,1,12],[9,1,12],[10,1,9],[11,1,5]]], // P50
+  [16, [[0,1,0],[1,1,-16],[2,1,-9],[3,1,0],[4,1,3],[5,1,-16],[6,1,-9],[7,1,0],[8,1,8],[9,1,-16],[10,1,-9],[11,1,0],[12,1,3],[13,1,-16],[14,1,-9],[15,1,0]]], // P51
+  [16, [[0,1,0],[1,1,0],[2,1,-5],[3,1,3],[6,1,2],[8,1,0],[9,1,0],[10,1,-5],[11,1,-2],[14,1,0]]], // P52
+  [16, [[0,1,0],[1,1,0],[2,1,0],[3,1,12],[4,1,0],[5,1,0],[6,1,12],[7,1,0],[8,1,0],[9,1,12],[10,1,0],[11,1,0],[12,1,0],[13,1,0],[14,1,12],[15,1,0]]], // P53
+  [16, [[0,1,0],[1,1,0],[2,1,12],[3,1,0],[4,1,0],[5,3,15],[8,1,0],[9,1,14],[10,1,0],[12,1,0],[13,1,7],[14,1,0],[15,1,0]]], // P54
+  [32, [[0,1,0],[3,1,0],[6,3,3],[10,1,2],[12,1,2],[13,1,0],[16,1,0],[18,1,0],[19,1,0],[22,3,-2],[26,1,-5],[28,1,-2],[29,1,0]]], // P55
+  [16, [[0,1,0],[1,1,0],[3,1,3],[6,1,0],[8,1,5],[10,1,0],[11,1,3],[14,1,0]]], // P56
+  [16, [[0,1,0],[1,1,0],[2,4,12],[6,1,10],[8,1,0],[10,1,7],[12,1,5],[14,1,3]]], // P57
+  [16, [[0,1,-12],[1,1,-12],[2,2,0],[4,1,-2],[5,1,0],[6,1,-12],[7,3,0],[10,2,3],[12,1,-2],[13,3,0]]], // P58
+  [32, [[0,1,0],[1,1,0],[2,2,12],[4,1,16],[6,1,0],[7,1,12],[10,2,14],[12,1,10],[13,1,12],[14,2,7],[16,1,0],[18,1,0],[19,1,0],[20,1,16],[22,1,0],[23,1,17],[26,2,24],[28,1,19],[29,1,12],[30,1,7],[31,1,4]]], // P59
+  [16, [[0,1,0],[1,1,3],[2,1,7],[3,1,10],[4,1,15],[5,1,10],[6,1,7],[7,1,3]]], // P60
+  [16, [[0,1,0],[2,1,4],[3,1,7],[4,1,12],[6,1,7],[7,1,4]]], // P61
+  [16, [[0,1,0],[1,1,12],[2,1,0],[3,1,14],[4,1,0],[5,1,7],[6,1,16],[7,1,12],[8,1,0],[9,1,12],[10,1,0],[11,1,14],[12,1,19],[13,1,7],[14,1,12],[15,1,0]]], // P62
+  [16, [[0,1,0],[1,1,12],[2,1,0],[3,2,14],[5,1,12],[6,1,7],[7,1,0],[8,1,0],[9,1,12],[10,1,14],[11,2,19],[13,1,14],[14,1,7],[15,1,0]]], // P63
+  [16, [[0,1,0],[1,1,7],[2,1,12],[3,1,0],[4,1,13],[5,1,12],[6,1,7],[7,1,12],[8,1,0],[9,1,7],[10,1,12],[11,1,7],[12,1,19],[13,1,7],[14,1,12],[15,1,0]]], // P64
+]
 // Orthogonal Walsh-sign FDN output taps (dot product = 0.000) eliminate L/R anti-phase cancellation.
 const REV_OUT_WEIGHTS_L = [1, -0.8, 0.6, -0.5, 0.75, -0.65, 0.5, -0.85]
 const REV_OUT_WEIGHTS_R = [0.85, 0.5, -0.65, -0.75, -0.5, -0.6, 0.8, 1]
@@ -1479,7 +1566,7 @@ class Env {
           continue
         }
         const p = clamp(this.t / a, 0, 1)
-        this.level = this.attackFrom + (1 - this.attackFrom) * curveAt(p, atkCurve)
+        this.level = this.attackFrom + (1 - this.attackFrom) * attackCurveAt(p, atkCurve)
         return envQuant(clamp(this.level, 0, 1), quant)
       }
       if (this.phase === 'hold') {
@@ -1635,9 +1722,19 @@ class Voice {
     this.unisonOffset = 0 // detune offset (-1..1) for true multi-voice Unison
     this.unisonPan = 0 // stereo spread offset (-1..1) for true Unison
     this.unisonGain = 1
-    this.analogPitch = (Math.random() * 2 - 1) * 0.15
-    this.analogCut = (Math.random() * 2 - 1) * 0.02
-    this.panPos = (idx % 2 === 0 ? -1 : 1) * (0.2 + (idx / MAX_VOICES) * 0.6)
+    if (idx < HW_VOICES) {
+      this.analogPitch = (Math.random() * 2 - 1) * 0.15
+      this.analogCut = (Math.random() * 2 - 1) * 0.02
+    } else {
+      // Preallocating voices 8..15 must not consume extra Math.random() draws, otherwise the
+      // seeded 8V (default) sequence would shift and break bit-exact regression. Deterministic
+      // analog offsets are used until the extended voices are actually enabled.
+      const p = idx % HW_VOICES
+      this.analogPitch = (((p + 0.5) / HW_VOICES) * 2 - 1) * 0.15
+      this.analogCut = (((((p * 5) % HW_VOICES) + 0.5) / HW_VOICES) * 2 - 1) * 0.02
+    }
+    const panIdx = idx % HW_VOICES
+    this.panPos = (panIdx % 2 === 0 ? -1 : 1) * (0.2 + (panIdx / HW_VOICES) * 0.6)
     this.oscPhase = new Float64Array(3)
     this.mutPrev = new Float64Array(4)
     this.mutOut = new Float32Array(4)
@@ -1918,6 +2015,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.fxScratchRaw = new Float64Array(5)
     this.fxScratchNorm = new Float64Array(5)
     this.voices = Array.from({ length: MAX_VOICES }, (_, i) => new Voice(i))
+    this.voiceLimit = HW_VOICES // 8 = hardware/bit-exact default; 16 = extended polyphony
     this.masterGain = 0.75
     this.globalAge = 0
     this.heldKeys = new Map()
@@ -1947,6 +2045,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.arpActiveNotes = []
     this.arpGateLeft = 0
     this.arpLatched = new Set()
+    this.arpLatchedOrder = [] // preserves Arp Latch press order for Order mode
     this.arpPendingStart = false
     this.arpStepSec = 0
     this.arpRandFn = null
@@ -1955,6 +2054,10 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.arpRatchetSubSec = 0
     this.arpRatchetGateSec = 0
     this.arpRatchetNotes = []
+    this.arpPhraseOctIdx = 0
+    this.arpPhraseFreshStart = false
+    this.prevArpMode = -1
+    this.prevArpPhrase = -1
 
     // Delay line state (fractional reads, all 5 types incl. Reverse window)
     // 6.1s supports max 3.0s Reverse Delay (2*win readback margin without wrap collision)
@@ -2210,9 +2313,43 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       this.noteOn(msg.note, msg.velocity ?? 100, msg.channel ?? 0)
     } else if (msg.type === 'noteOff') {
       this.noteOff(msg.note, msg.velocity ?? 0, msg.channel ?? 0)
+    } else if (msg.type === 'voiceLimit') {
+      this.setVoiceLimit(msg.value)
     } else if (msg.type === 'panic') {
       this.panic()
     }
+  }
+
+  setVoiceLimit(value) {
+    const next = value === 16 ? 16 : HW_VOICES
+    const prev = this.voiceLimit
+    this.voiceLimit = next
+    if (prev > next) {
+      // 16 -> 8: retire voices 8..15 immediately, zero envelopes/ramps so no stuck or NaN
+      // tail can remain outside the active render range, and drop stale Arp note refs.
+      for (let i = next; i < this.voices.length; i++) {
+        const v = this.voices[i]
+        if (!v.active && !v.held && !v.sustained && !v.sostenuto) continue
+        v.active = false
+        v.held = false
+        v.sustained = false
+        v.sostenuto = false
+        v.glideActive = false
+        v.ctrlReady = false
+        v.ctrlAmpGain = 0
+        v.ampGainCur = 0
+        v.ampGainStep = 0
+        v.ampGainRem = 0
+        for (const e of v.envs) { e.phase = 'idle'; e.level = 0; e.t = 0; e.loopCount = 0 }
+      }
+      if (this.arpActiveNotes.length || this.arpRatchetNotes.length) {
+        const sounding = new Set()
+        for (let i = 0; i < next; i++) if (this.voices[i].active) sounding.add(this.voices[i].note)
+        if (this.arpActiveNotes.length) this.arpActiveNotes = this.arpActiveNotes.filter((n) => sounding.has(n))
+        if (this.arpRatchetNotes.length) this.arpRatchetNotes = this.arpRatchetNotes.filter((n) => sounding.has(n))
+      }
+    }
+    this.rotateVoiceIdx %= next
   }
 
   rebuildParamCache() {
@@ -2397,10 +2534,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
 
     const arpEnable = get('arpenable', 0) > 0
     const arpLatch = get('arplatch', 0) > 0
+    const arpMode = Math.round(get('arpmode', 0))
+    const arpPhrase = clamp(Math.round(get('arpphrase', 1)), 1, ARP_PHRASES.length)
     if (this.prevArpEnable && !arpEnable) {
       for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
       this.arpActiveNotes = []
       this.arpLatched.clear()
+      this.arpLatchedOrder = []
       this.arpPendingStart = false
       this.arpGateLeft = 0
       this.arpPhase = 0
@@ -2410,25 +2550,54 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       this.arpRatchetLeft = 0
       this.arpRatchetPhase = 0
       this.arpRatchetNotes = []
+      this.arpPhraseOctIdx = 0
+      this.arpPhraseFreshStart = false
     } else if (!this.prevArpEnable && arpEnable) {
       // Enabling Arp must only inherit keys currently held down, never historical released notes.
       this.arpLatched.clear()
       for (const k of this.heldKeys.values()) this.arpLatched.add(k.note)
+      this.rebuildArpLatchedOrder()
       this.arpIdx = 0
       this.arpStepCount = 0
+      this.arpPhraseOctIdx = 0
+      this.arpPhraseFreshStart = arpMode === 7 && this.arpLatched.size > 0
       this.arpPendingStart = this.arpLatched.size > 0
     } else if (this.prevArpLatch && !arpLatch) {
       this.arpLatched.clear()
       for (const k of this.heldKeys.values()) this.arpLatched.add(k.note)
+      this.rebuildArpLatchedOrder()
       if (this.arpLatched.size === 0) {
         for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
         this.arpActiveNotes = []
         this.arpGateLeft = 0
         this.arpPendingStart = false
+        this.arpPhraseOctIdx = 0
+        this.arpPhraseFreshStart = false
       }
+    } else if (
+      this.prevArpMode >= 0 &&
+      (this.prevArpMode === 7 || arpMode === 7) &&
+      (arpMode !== this.prevArpMode || (arpMode === 7 && arpPhrase !== this.prevArpPhrase))
+    ) {
+      // Entering/leaving Phrase mode or switching phrase resets cursor & releases active notes cleanly.
+      for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
+      this.arpActiveNotes = []
+      this.arpGateLeft = 0
+      this.arpPhase = 0
+      this.arpIdx = 0
+      this.arpStepCount = 0
+      this.arpStepSec = 0
+      this.arpRatchetLeft = 0
+      this.arpRatchetPhase = 0
+      this.arpRatchetNotes = []
+      this.arpPhraseOctIdx = 0
+      this.arpPhraseFreshStart = arpMode === 7 && arpEnable && this.arpLatched.size > 0
+      this.arpPendingStart = arpEnable && this.arpLatched.size > 0
     }
     this.prevArpEnable = arpEnable
     this.prevArpLatch = arpLatch
+    this.prevArpMode = arpMode
+    this.prevArpPhrase = arpPhrase
 
     this.snap = {
       osc, mut, env, lfo,
@@ -2518,7 +2687,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     let best = null
     let bestAge = -1
     const voices = this.voices
-    for (let i = 0; i < MAX_VOICES; i++) {
+    for (let i = 0; i < this.voiceLimit; i++) {
       const v = voices[i]
       if (v.active && v.age > bestAge) {
         best = v
@@ -2884,6 +3053,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.heldKeys.clear()
     this.heldOrder = []
     this.arpLatched.clear()
+    this.arpLatchedOrder = []
     this.sustain = false
     this.rotateVoiceIdx = 0
     this.sostNotes.clear()
@@ -2897,6 +3067,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.arpRatchetPhase = 0
     this.arpRatchetNotes = []
     this.arpStepSec = 0
+    this.arpPhraseOctIdx = 0
+    this.arpPhraseFreshStart = false
     for (const v of this.voices) {
       v.active = false
       v.held = false
@@ -2953,18 +3125,25 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     if (status === 0x90 && d2 > 0) this.noteOn(d1, d2, ch)
     else if (status === 0x80 || (status === 0x90 && d2 === 0)) this.noteOff(d1, d2, ch)
     else if (status === 0xa0) {
-      for (const v of this.voices) if (v.active && v.note === d1) v.polyAt = d2 / 127
+      for (let vi = 0; vi < this.voiceLimit; vi++) {
+        const v = this.voices[vi]
+        if (v.active && v.note === d1) v.polyAt = d2 / 127
+      }
     } else if (status === 0xb0) {
       this.cc[d1] = d2
       if (d1 === 64) {
         const down = d2 >= 64
         const susMode = Math.round(this.p('voicesustain', 0)) // 0=Sustain 1=Sostenuto 2=Mod Only
         if (down && !this.sustain) {
-          for (const v of this.voices) if (v.active) this.triggerEnvsBySource(v, 9, true)
+          for (let vi = 0; vi < this.voiceLimit; vi++) {
+            const v = this.voices[vi]
+            if (v.active) this.triggerEnvsBySource(v, 9, true)
+          }
           if (susMode === 1) {
             // Sostenuto: latch notes held at pedal down; they sustain and are protected from stealing.
             this.sostNotes.clear()
-            for (const v of this.voices) {
+            for (let vi = 0; vi < this.voiceLimit; vi++) {
+              const v = this.voices[vi]
               if (v.active && v.held) {
                 v.sostenuto = true
                 this.sostNotes.add(`${v.channel}:${v.note}`)
@@ -2973,7 +3152,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           }
         }
         if (this.sustain && !down) {
-          for (const v of this.voices) {
+          for (let vi = 0; vi < this.voiceLimit; vi++) {
+            const v = this.voices[vi]
             if (susMode === 1) {
               if (v.sostenuto && !v.held) {
                 v.sostenuto = false
@@ -2990,17 +3170,26 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         }
         this.sustain = down
       } else if (d1 === 74) {
-        for (const v of this.voices) if (v.active && v.channel === ch) v.mpeY = d2 / 127
+        for (let vi = 0; vi < this.voiceLimit; vi++) {
+          const v = this.voices[vi]
+          if (v.active && v.channel === ch) v.mpeY = d2 / 127
+        }
       } else if (d1 === 123 || d1 === 120) {
         this.panic()
       }
     } else if (status === 0xd0) {
       this.globalAT = d1 / 127
-      for (const v of this.voices) if (v.active && v.channel === ch) v.polyAt = d1 / 127
+      for (let vi = 0; vi < this.voiceLimit; vi++) {
+        const v = this.voices[vi]
+        if (v.active && v.channel === ch) v.polyAt = d1 / 127
+      }
     } else if (status === 0xe0) {
       const norm = ((d1 + (d2 << 7)) - 8192) / 8192
       this.globalPB = norm
-      for (const v of this.voices) if (v.active && v.channel === ch) v.mpeX = norm
+      for (let vi = 0; vi < this.voiceLimit; vi++) {
+        const v = this.voices[vi]
+        if (v.active && v.channel === ch) v.mpeX = norm
+      }
     }
   }
 
@@ -3012,8 +3201,23 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.heldKeys.set(`${ch}:${note}`, { note, ch, vel })
     if (!this.heldOrder.includes(note)) this.heldOrder.push(note)
     const arpOn = this.p('arpenable', 0) > 0
+    const arpLatch = this.p('arplatch', 0) > 0
     const wasEmpty = this.arpLatched.size === 0
-    if (arpOn) this.arpLatched.add(note)
+    const freshLatch = arpOn && arpLatch && !overlap
+    if (freshLatch) {
+      // Latch: pressing a new key after all keys were released starts a brand-new pattern.
+      this.arpLatched.clear()
+      this.arpLatchedOrder = []
+      this.arpIdx = 0
+      this.arpStepCount = 0
+      this.arpDir = 1
+      // Also switches immediately when a previous latched step is still sounding.
+      this.arpPendingStart = true
+    }
+    if (arpOn) {
+      this.arpLatched.add(note)
+      if (!this.arpLatchedOrder.includes(note)) this.arpLatchedOrder.push(note)
+    }
     this.lastNote = note
     if (firstTrigger) this.vibPhase = 0
     // Manual p.56: TrigSync = Single (1) is one shared LFO that is retriggered by EVERY new note.
@@ -3039,7 +3243,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     if (arpOn) {
       // Defer the first Arp step to the next control tick so simultaneous note-ons
       // (chords / Down / Chord modes) are all latched before the first step runs.
-      if (wasEmpty && this.arpActiveNotes.length === 0) this.arpPendingStart = true
+      if (!freshLatch && wasEmpty && this.arpActiveNotes.length === 0) this.arpPendingStart = true
       return
     }
     this.triggerVoice(note, vel, ch, overlap)
@@ -3054,12 +3258,19 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         for (const k of this.heldKeys.values()) {
           if (k.note === note) { stillHeld = true; break }
         }
-        if (!stillHeld) this.arpLatched.delete(note)
-        if (this.heldKeys.size === 0) this.arpLatched.clear()
+        if (!stillHeld) {
+          this.arpLatched.delete(note)
+          this.arpLatchedOrder = this.arpLatchedOrder.filter((n) => n !== note)
+        }
+        if (this.heldKeys.size === 0) {
+          this.arpLatched.clear()
+          this.arpLatchedOrder = []
+        }
       }
       return
     }
     this.arpLatched.delete(note)
+    this.arpLatchedOrder = this.arpLatchedOrder.filter((n) => n !== note)
     this.releaseVoice(note, velByte / 127, ch, true)
   }
 
@@ -3167,12 +3378,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
   }
 
   triggerUnison(note, vel, ch, overlap, forceLegato = null) {
-    const count = clamp(Math.round(this.p('voicedensity', 4)), 1, MAX_VOICES)
+    // Unison stays capped at the hardware 8 voices regardless of the 16V polyphony setting.
+    const count = clamp(Math.round(this.p('voicedensity', 4)), 1, HW_VOICES)
     const gain = Math.min(1, 0.80 / Math.pow(count, 0.22))
     const ref = this.voices[0]
     const legato = forceLegato !== null ? forceLegato
       : (ref.active && ref.envs[1].phase !== 'idle' && ref.envs[1].phase !== 'release')
-    for (let i = 0; i < MAX_VOICES; i++) {
+    for (let i = 0; i < this.voiceLimit; i++) {
       if (i < count) {
         const norm = count === 1 ? 0 : (i / (count - 1)) * 2 - 1 // -1..+1
         this.initVoiceState(this.voices[i], note, vel, ch, norm, norm, gain, legato, overlap, true)
@@ -3199,7 +3411,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     if (polyMode >= 1) {
       // Mono / Mono Lo / Mono Hi
       const v = this.voices[0]
-      for (let i = 1; i < MAX_VOICES; i++) {
+      for (let i = 1; i < this.voiceLimit; i++) {
         this.voices[i].active = false
         this.voices[i].held = false
         this.voices[i].sostenuto = false
@@ -3213,12 +3425,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     }
     // Polyphonic: Stereo Mode allocation (only Poly; Manual p.76)
     const stereoMode = Math.round(this.p('voicestereomode', 1))
+    const limit = this.voiceLimit
     let v = null
     // DSP 8J: Arp ratchet retriggers reuse an existing active/releasing voice on the exact
     // same note (when not sostenuto-locked) instead of stacking 4-8 duplicate voices in
     // Rotate/Random mode (keeps A086 CPU near b8h without changing onset rhythm).
     if (reuseSameNote) {
-      for (let i = 0; i < MAX_VOICES; i++) {
+      for (let i = 0; i < limit; i++) {
         const cand = this.voices[i]
         if (cand.active && !cand.sostenuto && cand.note === note) { v = cand; break }
       }
@@ -3227,29 +3440,33 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       // reuse matching voice
     } else if (stereoMode === 0) {
       // Rotate: round-robin across left->right voice order, even repeated notes.
-      for (let k = 0; k < MAX_VOICES; k++) {
-        const idx = (this.rotateVoiceIdx + k) % MAX_VOICES
+      for (let k = 0; k < limit; k++) {
+        const idx = (this.rotateVoiceIdx + k) % limit
         const cand = this.voices[idx]
         if (cand.sostenuto) continue
         v = cand
-        this.rotateVoiceIdx = (idx + 1) % MAX_VOICES
+        this.rotateVoiceIdx = (idx + 1) % limit
         break
       }
     } else if (stereoMode === 2) {
       // Random: choose a random free voice; fall back to random unprotected active voice.
       const free = []
-      for (let i = 0; i < MAX_VOICES; i++) if (!this.voices[i].active && !this.voices[i].sostenuto) free.push(this.voices[i])
+      for (let i = 0; i < limit; i++) if (!this.voices[i].active && !this.voices[i].sostenuto) free.push(this.voices[i])
       if (free.length) v = free[Math.floor(Math.random() * free.length)]
       else {
         const avail = []
-        for (let i = 0; i < MAX_VOICES; i++) if (!this.voices[i].sostenuto) avail.push(this.voices[i])
+        for (let i = 0; i < limit; i++) if (!this.voices[i].sostenuto) avail.push(this.voices[i])
         if (avail.length) v = avail[Math.floor(Math.random() * avail.length)]
       }
     } else {
       // Alter: lowest free voice; all released resets order naturally to V1.
-      v = this.voices.find((x) => !x.active && !x.sostenuto)
+      for (let i = 0; i < limit; i++) {
+        const x = this.voices[i]
+        if (!x.active && !x.sostenuto) { v = x; break }
+      }
       if (!v) {
-        const cands = this.voices.filter((x) => !x.sostenuto)
+        const cands = []
+        for (let i = 0; i < limit; i++) if (!this.voices[i].sostenuto) cands.push(this.voices[i])
         if (cands.length) {
           v = cands.reduce((best, x) => {
             const bRel = best.envs[1].phase === 'release' ? 1 : 0
@@ -3295,7 +3512,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       const matches = v0.active && v0.note === note && (v0.channel === ch || ch === 0)
       if (matches) {
         const latchedSost = v0.sostenuto && Math.round(this.p('voicesustain', 0)) === 1
-        for (const v of this.voices) {
+        for (let i = 0; i < this.voiceLimit; i++) {
+          const v = this.voices[i]
           if (v.active && v.note === note && (v.channel === ch || ch === 0)) {
             v.held = false
             v.offVel = offVel
@@ -3310,7 +3528,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
               this.triggerUnison(fb.note, fb.vel, fb.ch, true, legato)
             } else {
               const v = this.voices[0]
-              for (let i = 1; i < MAX_VOICES; i++) {
+              for (let i = 1; i < this.voiceLimit; i++) {
                 this.voices[i].active = false
                 this.voices[i].held = false
                 this.voices[i].sostenuto = false
@@ -3325,7 +3543,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         return
       }
     }
-    for (const v of this.voices) {
+    for (let i = 0; i < this.voiceLimit; i++) {
+      const v = this.voices[i]
       if (!v.active || v.note !== note) continue
       if (polyMode < 4 && v.channel !== ch && ch !== 0) continue
       v.held = false
@@ -3446,11 +3665,26 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     return octs
   }
 
+  rebuildArpLatchedOrder() {
+    const next = []
+    const add = (n) => {
+      if (this.arpLatched.has(n) && !next.includes(n)) next.push(n)
+    }
+    for (const n of this.heldOrder) add(n)
+    for (const n of this.arpLatchedOrder) add(n)
+    for (const n of this.arpLatched) add(n)
+    this.arpLatchedOrder = next
+  }
+
   buildArpPool() {
     const mode = Math.round(this.p('arpmode', 0))
-    const base = mode === 4 && this.heldOrder.length > 0
-      ? this.heldOrder.filter((n) => this.arpLatched.has(n))
-      : [...this.arpLatched].sort((a, b) => a - b)
+    let base
+    if (mode === 4) {
+      const ordered = this.arpLatchedOrder.filter((n) => this.arpLatched.has(n))
+      base = ordered.length > 0 ? ordered : [...this.arpLatched].sort((a, b) => a - b)
+    } else {
+      base = [...this.arpLatched].sort((a, b) => a - b)
+    }
     if (base.length === 0) return []
     const octaves = clamp(Math.round(this.p('arpoctave', 1)), 1, 6)
     const octMode = Math.round(this.p('arpoctmode', 0)) // 0=Up, 1=Down, 2=Up/Down, 3=Alt, 4=Alt 2
@@ -3499,8 +3733,103 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.arpStepSec = stepSec
     this.arpStepCount++
     const mode = Math.round(this.p('arpmode', 0))
-    const gateFrac = clamp(this.p('arpgate', 50) / 100, 0.05, 0.98)
     const arpLen = clamp(Math.round(this.p('arplength', 0)), 0, 32)
+    // Mode 7 (Phrase): Manual p.78-79 + hardware-captured ARP_PHRASES (64 phrases).
+    // Multi-key root uses the most recently pressed held/latched note (fallback lowest held note),
+    // repeating across arpoctave / arpoctmode. Gate scales each event's baked-in duration linearly
+    // (including 100% = 1.0 and 0.5-step values in Phrase 01/24); ties keep sounding without retrigger,
+    // rests stay silent, and consecutive same-pitch events release & retrigger cleanly.
+    if (mode === 7) {
+      const baseOrdered = this.arpLatchedOrder.filter((n) => this.arpLatched.has(n))
+      const rootNote = baseOrdered.length > 0
+        ? baseOrdered[baseOrdered.length - 1]
+        : (this.arpLatched.size > 0 ? [...this.arpLatched].sort((a, b) => a - b)[0] : -1)
+      if (rootNote < 0) {
+        for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
+        this.arpActiveNotes = []
+        this.arpGateLeft = 0
+        this.arpRatchetLeft = 0
+        this.arpRatchetPhase = 0
+        this.arpRatchetNotes = []
+        this.arpIdx = 0
+        this.arpPhraseOctIdx = 0
+        return stepSec
+      }
+      const phraseIdx = clamp(Math.round(this.p('arpphrase', 1)), 1, ARP_PHRASES.length) - 1
+      const [phraseSteps, events] = ARP_PHRASES[phraseIdx]
+      const patLen = arpLen > 0 ? arpLen : phraseSteps
+      if (this.arpPhraseFreshStart) {
+        this.arpPhraseFreshStart = false
+        // Manual p.79: raw 0..64 centered at 32 -> -32..+32; start at stepOff mod patLen, then loop 0..patLen-1.
+        const stepOff = clamp(Math.round(this.p('arpstepoffset', 32)) - 32, -32, 32)
+        this.arpIdx = ((stepOff % patLen) + patLen) % patLen
+        this.arpPhraseOctIdx = 0
+      }
+      const octaves = clamp(Math.round(this.p('arpoctave', 1)), 1, 6)
+      const octMode = Math.round(this.p('arpoctmode', 0))
+      const baseOcts = this.buildArpOctaves(octaves, octMode)
+      let phraseOcts = baseOcts
+      if (octMode === 3 && octaves > 1) phraseOcts = [...baseOcts, ...[...baseOcts].reverse()]
+      else if (octMode === 4 && octaves > 1) phraseOcts = [...baseOcts, ...baseOcts.slice(1, -1).reverse()]
+      const curIdx = ((this.arpIdx % patLen) + patLen) % patLen
+      const stepInPhrase = curIdx % phraseSteps
+      const octOff = phraseOcts[this.arpPhraseOctIdx % phraseOcts.length] ?? 0
+      const nextIdx = (curIdx + 1) % patLen
+      this.arpIdx = nextIdx
+      if (nextIdx === 0 && phraseOcts.length > 1) {
+        this.arpPhraseOctIdx = (this.arpPhraseOctIdx + 1) % phraseOcts.length
+      }
+      let ev = null
+      for (let i = 0; i < events.length; i++) {
+        if (events[i][0] === stepInPhrase) { ev = events[i]; break }
+      }
+      if (!ev) {
+        this.arpRatchetLeft = 0
+        this.arpRatchetPhase = 0
+        this.arpRatchetNotes = []
+        return stepSec
+      }
+      const evLen = Math.min(ev[1], patLen - curIdx)
+      const note = clamp(rootNote + octOff * 12 + ev[2], 12, 120)
+      for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
+      this.arpActiveNotes = []
+      this.arpRatchetLeft = 0
+      this.arpRatchetPhase = 0
+      this.arpRatchetNotes = []
+      // Pass reuseSameNote=true so back-to-back same-pitch notes (even when gate=100% releases
+      // on the same control block) reuse the voice cleanly with a fresh envelope instead of stacking.
+      this.triggerVoice(note, 0.85, 0, false, true)
+      this.arpActiveNotes.push(note)
+      // Allow exact 100% gate (1.0) in Phrase mode so baked-in durations (incl. 5.5 and 0.5) match HW.
+      const phraseGateFrac = clamp(this.p('arpgate', 50) / 100, 0.05, 1)
+      const refStep = evLen <= 1 ? stepSec : baseStep
+      const ratchetRaw = clamp(Math.round(this.p('arpratchet', 0)), 0, 127)
+      const chance = clamp(this.p('arpchance', 0), 0, 100) / 100
+      let subdivs = 1
+      if (ratchetRaw >= 32 && chance > 0 && this.arpNextRand() < chance) {
+        if (ratchetRaw >= 96) {
+          const r = this.arpNextRand()
+          subdivs = r < 0.34 ? 2 : r < 0.67 ? 4 : 8
+        } else if (ratchetRaw >= 64) {
+          subdivs = this.arpNextRand() < 0.5 ? 2 : 4
+        } else {
+          subdivs = 2
+        }
+      }
+      if (subdivs > 1) {
+        const subSec = stepSec / subdivs
+        this.arpRatchetSubSec = subSec
+        this.arpRatchetGateSec = subSec * phraseGateFrac
+        this.arpRatchetPhase = 0
+        this.arpRatchetLeft = subdivs - 1
+        this.arpRatchetNotes = [note]
+        this.arpGateLeft = this.arpRatchetGateSec
+      } else {
+        this.arpGateLeft = refStep * evLen * phraseGateFrac
+      }
+      return stepSec
+    }
+    const gateFrac = clamp(this.p('arpgate', 50) / 100, 0.05, 0.98)
     for (const n of this.arpActiveNotes) this.releaseVoice(n, 0, 0)
     this.arpActiveNotes = []
     this.arpRatchetLeft = 0
@@ -3509,7 +3838,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
 
     const stepNotes = []
     if (mode === 6) {
-      const baseNotes = [...this.arpLatched].sort((a, b) => a - b).slice(0, MAX_VOICES)
+      const baseNotes = [...this.arpLatched].sort((a, b) => a - b).slice(0, this.voiceLimit)
       if (baseNotes.length === 0) return stepSec
       const octaves = clamp(Math.round(this.p('arpoctave', 1)), 1, 6)
       const octMode = Math.round(this.p('arpoctmode', 0))
@@ -3591,6 +3920,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         this.arpIdx = 0
         this.arpDir = 1
         this.arpStepSec = 0
+        this.arpPhraseOctIdx = 0
+        this.arpPhraseFreshStart = true
         this.fireArpStep()
       }
       // Duration of the step that is currently sounding (keeps Swing long/short phase
@@ -3678,7 +4009,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           }
           if (!spec.oneShot && Math.floor(this.globLfoPhase[i]) > prevFloor) {
             this.globLfoSh[i] = Math.random() * 2 - 1
-            for (const v of this.voices) {
+            for (let vi = 0; vi < this.voiceLimit; vi++) {
+              const v = this.voices[vi]
               if (v.active && this.lfoEnvRetriggerAllowed(v)) this.triggerEnvsBySource(v, 2 + i, true)
             }
           }
@@ -3721,7 +4053,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       vibSemi = (snap.vibAmount * 0.1) * (this.cc[1] / 127) * Math.sin(TWO_PI * this.vibPhase)
     }
 
-    for (let vi = 0; vi < MAX_VOICES; vi++) {
+    for (let vi = 0; vi < this.voiceLimit; vi++) {
       const v = this.voices[vi]
       if (!v.active) continue
       if (v.glideActive) {
@@ -3989,7 +4321,10 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       // LP Gate verified on HW g8_lpgate_mm_c256_d768 (-39.07 dB) vs g8_lpgate_wn_c768 (-39.05 dB).
       // DSP 8T: LP Fat 12 (2) also unity 1.0x, verified on HW batch-8t-hw (cut=256 + MM/Macro +0.25 === cut=512:
       // MM 0.66 dB / Macro 1.07 dB vs c512, 17.6 dB vs c768; repeat 0.72 dB).
-      const f1MmCutScale = (snap.f1Type === 7 || snap.f1Type === 1 || snap.f1Type === 4 || snap.f1Type === 2) ? 1.0 : 2.0
+      // DSP B003 P0 (verified on HW batch-b003-hw DR B003 + old24 A008/A086/B122): LP Ladder 12 (0)
+      // also uses unity 1.0x MM/Macro->f1cutoff scale (B003 f1Hz 408->133 Hz vs HW peak 130.8 Hz,
+      // tRMSE 15.40->7.27 dB; old24 A008 tRMSE 10.52->6.74 dB).
+      const f1MmCutScale = (snap.f1Type === 0 || snap.f1Type === 7 || snap.f1Type === 1 || snap.f1Type === 4 || snap.f1Type === 2) ? 1.0 : 2.0
       let f1ModSum =
         (m.filter1cutoff || 0) * f1MmCutScale +
         env0 * f1Env1Eff * f1VelGain * f1EnvScale +
@@ -5355,6 +5690,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     const mixActiveN = snap.mixN > 0.001 || (mixActiveR && (rSrc1 === 3 || rSrc2 === 3)) || this.activeMods.length > 0 || this.activeMacros.length > 0
     const outTrim = this.masterGain * OUTPUT_TRIM
     const voices = this.voices
+    const voiceLimit = this.voiceLimit
 
     const warmTarget = snap.warmMode === true
     if (warmTarget !== this.warmActive) {
@@ -5394,7 +5730,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       let busR = 0
       let activeCount = 0
 
-      for (let vi = 0; vi < MAX_VOICES; vi++) {
+      for (let vi = 0; vi < voiceLimit; vi++) {
         const v = voices[vi]
         if (!v.active || !v.ctrlReady) continue
         activeCount++
@@ -5423,10 +5759,11 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           v.ctrlMutWetT[0] < 0.002 && v.ctrlMutWetT[1] < 0.002 &&
           (!si[SM_MUT_WET] || sv[SM_MUT_WET] < 0.002) && (!si[SM_MUT_WET + 1] || sv[SM_MUT_WET + 1] < 0.002)
         let s0 = this.sampleOscCached(osc0, dt0, ph0, 1, scan0, wIdx0, hi0)
-        if (osc0.bit > 0) s0 = applyBitReduction(s0, osc0.bit)
+        // Keep RingMod Osc1 tap pre-Mutant (pending dedicated RingMod HW probe).
         const rawS0 = Number.isFinite(s0) ? s0 : 0
         s0 = this.applyMutant(s0, ph0, dt0, 1, v, osc0, scan0, mut0, v.ctrlMutDepthT[0], v.ctrlMutWetT[0], wIdx0)
         s0 = this.applyMutant(s0, ph0, dt0, 2, v, osc0, scan0, mut1, v.ctrlMutDepthT[1], v.ctrlMutWetT[1], wIdx0, mut0)
+        if (osc0.bit > 0) s0 = applyBitReduction(s0, osc0.bit)
         if (!Number.isFinite(s0)) s0 = 0
         v.lastOsc[0] = s0
         oscOut[0] = s0
@@ -5447,10 +5784,11 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           v.ctrlMutWetT[2] < 0.002 && v.ctrlMutWetT[3] < 0.002 &&
           (!si[SM_MUT_WET + 2] || sv[SM_MUT_WET + 2] < 0.002) && (!si[SM_MUT_WET + 3] || sv[SM_MUT_WET + 3] < 0.002)
         let s1 = this.sampleOscCached(osc1, dt1, ph1, 1, scan1, wIdx1, hi1)
-        if (osc1.bit > 0) s1 = applyBitReduction(s1, osc1.bit)
+        // Keep RingMod Osc2 tap pre-Mutant (pending dedicated RingMod HW probe).
         const rawS1 = Number.isFinite(s1) ? s1 : 0
         s1 = this.applyMutant(s1, ph1, dt1, 3, v, osc1, scan1, mut2, v.ctrlMutDepthT[2], v.ctrlMutWetT[2], wIdx1)
         s1 = this.applyMutant(s1, ph1, dt1, 4, v, osc1, scan1, mut3, v.ctrlMutDepthT[3], v.ctrlMutWetT[3], wIdx1, mut2)
+        if (osc1.bit > 0) s1 = applyBitReduction(s1, osc1.bit)
         if (!Number.isFinite(s1)) s1 = 0
         v.lastOsc[1] = s1
         oscOut[1] = s1
@@ -5690,8 +6028,9 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         frame[i] = this.scopeBuf[idx]
         idx = (idx + 1) % this.scopeBuf.length
       }
-      const voices = this.voices.reduce((n, v) => n + (v.active ? 1 : 0), 0)
-      this.port.postMessage({ type: 'telemetry', frame, voices, peak: this.peak })
+      let activeVoices = 0
+      for (let vi = 0; vi < voiceLimit; vi++) if (this.voices[vi].active) activeVoices++
+      this.port.postMessage({ type: 'telemetry', frame, voices: activeVoices, peak: this.peak })
     }
 
     return true
