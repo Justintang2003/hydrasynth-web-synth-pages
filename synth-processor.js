@@ -84,6 +84,41 @@ function cutoffNormToHz(norm, sr) {
   return clamp(20 * Math.pow(maxHz / 20, clamp(norm, 0, 1)), 20, maxHz)
 }
 
+// LP Ladder 12 (f1Type=0) cutoff multiplier anchors.
+// Batch 6K P0-2 low-cut anchors kept at cn=0/0.125; cn=0.19/0.25/0.5 re-calibrated
+// from batch-a008-hw clean probes ldr_c195_d0/ldr_c256_d0/ldr_c512_d0:
+//   0.19 -> 0.95 (H1 match), 0.25 -> 0.86 (B003 cn=0.2745 restraint), 0.5 -> 1.05 (fitFc 654 Hz match).
+function ldr12CutoffMul(cn) {
+  const cn0 = clamp(cn, 0, 1)
+  if (cn0 <= 0.125) return 0.60 + (0.66 - 0.60) * (cn0 / 0.125)
+  if (cn0 <= 0.19) return 0.66 + (0.95 - 0.66) * ((cn0 - 0.125) / 0.065)
+  if (cn0 <= 0.25) return 0.95 + (0.86 - 0.95) * ((cn0 - 0.19) / 0.06)
+  if (cn0 <= 0.5) return 0.86 + (1.05 - 0.86) * ((cn0 - 0.25) / 0.25)
+  return 1.05 + (1.18 - 1.05) * clamp((cn0 - 0.5) / 0.5, 0, 1)
+}
+
+// LP Ladder 12 (f1Type=0) drive level target curve (PCHIP smooth monotone through
+// batch-a008-hw cut=256 clean-saw drive sweep at d=0/0.2422/0.5/0.6953/1:
+// 0/+0.45/+4.61/+9.34/+15.36 dB relative to drive=0).
+// Piecewise cubic Hermite coefficients keep the curve continuous and monotone at HRP nodes.
+function ldr12DriveTargetDb(d) {
+  const dd = clamp(d, 0, 1)
+  if (dd <= 0.2421875) {
+    const t = dd / 0.2421875
+    return t * t * (0.54955115 - 0.09955115 * t)
+  }
+  if (dd <= 0.5) {
+    const t = (dd - 0.2421875) / 0.2578125
+    return 0.45 + t * (0.85209072 + t * (5.73626207 - 2.42835279 * t))
+  }
+  if (dd <= 0.6953125) {
+    const t = (dd - 0.5) / 0.1953125
+    return 4.61 + t * (3.81784583 + t * (2.27232373 - 1.36016956 * t))
+  }
+  const t = (dd - 0.6953125) / 0.3046875
+  return 9.34 + t * (6.67989600 + t * (-0.49177325 - 0.16812275 * t))
+}
+
 function timeNormToSec(norm, maxSec = 8.0) {
   const n = clamp(norm, 0, 1)
   return 0.001 + Math.pow(n, 3.0) * maxSec
@@ -1130,24 +1165,21 @@ class SVF {
     const sat = d * 0.85 + Math.max(0, r - 0.55) * 0.9
 
     if (type === 0) {
-      // LP Ladder 12: 2-pole SVF calibrated to out/filter-hw (res=0/256/512/800) + Batch 6K P0-2 low-cut anchors
-      const cn0 = clamp(cutoffNorm, 0, 1)
-      let ldr12Mul
-      if (cn0 <= 0.125) ldr12Mul = 0.60 + (0.66 - 0.60) * (cn0 / 0.125)
-      else if (cn0 <= 0.19) ldr12Mul = 0.66 + (0.74 - 0.66) * ((cn0 - 0.125) / 0.065)
-      else if (cn0 <= 0.25) ldr12Mul = 0.74 + (0.845 - 0.74) * ((cn0 - 0.19) / 0.06)
-      else if (cn0 <= 0.5) ldr12Mul = 0.845 + (0.887 - 0.845) * ((cn0 - 0.25) / 0.25)
-      else ldr12Mul = 0.887 + (1.18 - 0.887) * clamp((cn0 - 0.5) / 0.5, 0, 1)
-      const f0 = clamp(f * ldr12Mul, 20, sr * 0.43)
+      // LP Ladder 12: 2-pole SVF calibrated to out/filter-hw (res=0/256/512/800) + LDR12 P0 low-end anchors
+      const f0 = clamp(f * ldr12CutoffMul(cutoffNorm), 20, sr * 0.43)
       const k = clamp(1.68 - 1.92 * r, 0.11, 2.0)
       svfRun(s, f0, k, sr, this.lad2, 0)
       let y = _svfOut.lp
       if (d > 0.003) y = tanhApprox(y * (1 + d * 1.5)) / (1 + d * 0.2)
       out = y * (1.03 + r * 0.28)
-      // Low-drive output trim (0<d<50%): HW Ladder12 drive=24% (banka_007 drive=248)
-      // keeps the saturation harmonics but is ~6.3 dB below the Web drive-comp curve.
-      // Bell is zero at d=0 and d=50%, leaving flt_drv* (50%/100%) and drive=0 exact.
-      if (d > 0.003 && d < 0.5) out *= Math.pow(10, (-6.3 * Math.sin(Math.PI * d / 0.5)) / 20)
+      // DSP LDR12 P1: replace the old -6.3 dB low-drive bell with a calibrated smooth drive-level
+      // curve. Target = HW cut=256 sweep (+0.45/+4.61/+9.34/+15.36 dB at d=.242/.5/.695/1);
+      // _nb is the fitted P0 preDrive+post-tanh baseline gain in dB (0 at d=0), so the net output
+      // follows the HW sweep while keeping saturation harmonics intact. d=0 strictly bypassed.
+      if (d > 0.003) {
+        const nbDb = d * (23.8154 + d * (-14.7659 + d * (14.202 - d * 8.308)))
+        out *= Math.pow(10, (ldr12DriveTargetDb(d) - nbDb) / 20)
+      }
     } else if (type === 1) {
       // LP Ladder 24: 4-pole cascade calibrated to out/filter-hw (res=0/512/800)
       // Low-end cutoff curve: Batch 6K P0-2 measured Ladder24 cutoff multipliers (fc/base) anchors.
@@ -2020,6 +2052,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     this.globalAge = 0
     this.heldKeys = new Map()
     this.heldOrder = [] // preserves play order for Arp Order mode
+    // Arp Off + Latch held notes (separate from Arp's arpLatched): `${ch}:${note}` -> {note,ch,vel}
+    this.noteLatched = new Map()
     this.sustain = false
     this.rotateVoiceIdx = 0
     this.sostNotes = new Set()
@@ -2348,6 +2382,16 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         if (this.arpActiveNotes.length) this.arpActiveNotes = this.arpActiveNotes.filter((n) => sounding.has(n))
         if (this.arpRatchetNotes.length) this.arpRatchetNotes = this.arpRatchetNotes.filter((n) => sounding.has(n))
       }
+      if (this.noteLatched.size) {
+        const soundingKeys = new Set()
+        for (let i = 0; i < next; i++) {
+          const v = this.voices[i]
+          if (v.active) soundingKeys.add(`${v.channel}:${v.note}`)
+        }
+        for (const k of [...this.noteLatched.keys()]) {
+          if (!soundingKeys.has(k)) this.noteLatched.delete(k)
+        }
+      }
     }
     this.rotateVoiceIdx %= next
   }
@@ -2554,6 +2598,12 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       this.arpPhraseFreshStart = false
     } else if (!this.prevArpEnable && arpEnable) {
       // Enabling Arp must only inherit keys currently held down, never historical released notes.
+      // Hand off Arp Off + Latch voices: release them so the heldKeys-fed Arp starts cleanly
+      // without an old held voice hanging underneath (and physically held keys still enter Arp).
+      if (this.noteLatched.size) {
+        for (const ent of this.noteLatched.values()) this.releaseVoice(ent.note, 0, ent.ch, true)
+        this.noteLatched.clear()
+      }
       this.arpLatched.clear()
       for (const k of this.heldKeys.values()) this.arpLatched.add(k.note)
       this.rebuildArpLatchedOrder()
@@ -2563,6 +2613,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       this.arpPhraseFreshStart = arpMode === 7 && this.arpLatched.size > 0
       this.arpPendingStart = this.arpLatched.size > 0
     } else if (this.prevArpLatch && !arpLatch) {
+      // Arp Off + Latch -> Off: release latched notes no longer physically held; held keys keep sounding.
+      if (this.noteLatched.size) {
+        for (const [k, ent] of this.noteLatched) {
+          if (!this.heldKeys.has(k)) this.releaseVoice(ent.note, 0, ent.ch, true)
+        }
+        this.noteLatched.clear()
+      }
       this.arpLatched.clear()
       for (const k of this.heldKeys.values()) this.arpLatched.add(k.note)
       this.rebuildArpLatchedOrder()
@@ -2574,6 +2631,10 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         this.arpPhraseOctIdx = 0
         this.arpPhraseFreshStart = false
       }
+    } else if (!this.prevArpLatch && arpLatch && !arpEnable) {
+      // Turning Latch on while Arp is off: notes currently held down become latched too.
+      this.noteLatched.clear()
+      for (const [k, kk] of this.heldKeys) this.noteLatched.set(k, { note: kk.note, ch: kk.ch, vel: kk.vel })
     } else if (
       this.prevArpMode >= 0 &&
       (this.prevArpMode === 7 || arpMode === 7) &&
@@ -3052,6 +3113,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
   panic() {
     this.heldKeys.clear()
     this.heldOrder = []
+    this.noteLatched.clear()
     this.arpLatched.clear()
     this.arpLatchedOrder = []
     this.sustain = false
@@ -3198,10 +3260,19 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     const firstTrigger = !this.voices.some((v) => v.active)
     // Determine key overlap from the current held-key set BEFORE inserting this note.
     const overlap = this.heldKeys.size > 0
-    this.heldKeys.set(`${ch}:${note}`, { note, ch, vel })
-    if (!this.heldOrder.includes(note)) this.heldOrder.push(note)
     const arpOn = this.p('arpenable', 0) > 0
     const arpLatch = this.p('arplatch', 0) > 0
+    // Arp Off + Latch: a new key after all physical keys were released starts a fresh
+    // latched note set, releasing every previously latched voice first (never accumulative).
+    // Release BEFORE inserting the new key so Mono fallback sees no phantom held key.
+    if (!arpOn && arpLatch && !overlap) {
+      if (this.noteLatched.size) {
+        for (const ent of this.noteLatched.values()) this.releaseVoice(ent.note, 0, ent.ch, true)
+        this.noteLatched.clear()
+      }
+    }
+    this.heldKeys.set(`${ch}:${note}`, { note, ch, vel })
+    if (!this.heldOrder.includes(note)) this.heldOrder.push(note)
     const wasEmpty = this.arpLatched.size === 0
     const freshLatch = arpOn && arpLatch && !overlap
     if (freshLatch) {
@@ -3247,6 +3318,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       return
     }
     this.triggerVoice(note, vel, ch, overlap)
+    if (arpLatch) this.noteLatched.set(`${ch}:${note}`, { note, ch, vel })
   }
 
   noteOff(note, velByte, ch = 0) {
@@ -3271,6 +3343,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     }
     this.arpLatched.delete(note)
     this.arpLatchedOrder = this.arpLatchedOrder.filter((n) => n !== note)
+    // Arp Off + Latch: keep latched voices held after the physical key is released.
+    if (this.p('arplatch', 0) > 0) return
     this.releaseVoice(note, velByte / 127, ch, true)
   }
 
@@ -4309,8 +4383,9 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       // Manual p.46/48: Vel Env scales Env 1 Amount (if Env1 Amount is 0, Vel Env does nothing).
       const f1Vel = clamp((snap.f1VelRaw + (m.filter1velenv || 0) * 1024 - 512) / 512, -1, 1)
       const f1VelGain = f1Vel >= 0 ? 1 - f1Vel + f1Vel * v.vel : 1 + f1Vel * v.vel
-      // DSP 8D: LP Ladder 24 (type 1) env1->cutoff span calibration (F014_s3 12.0->4.1, F095_s3 12.2->5.7, A003 9.5->7.5 dB).
-      const f1EnvScale = snap.f1Type === 1 ? 0.72 : 1.0
+      // DSP 8D/9E P0: LP Ladder 24 (type 1) and LP Ladder 12 (type 0) env1->cutoff span calibration
+      // (type 0 from batch-a008-hw ldr_env_e670/e768: 1.0 -> 0.72; effective fc 548->303 Hz vs HW 322 Hz).
+      const f1EnvScale = (snap.f1Type === 1 || snap.f1Type === 0) ? 0.72 : 1.0
       // DSP 8D: LP 3-Ler (type 7) already has ~2x steeper cutoff curve after 8B-2e t7Mult;
       // keeping *2.0 double-counted MM/Macro->f1cutoff (a001_pat 0..127: 267/351/512/679/778 vs HW 266/287/354/424/517;
       // with *1.0: 267/281/345/425/505 Hz and C121 13.4->5.3 dB). Other models stay *2.0 (protects C021 MS20).
