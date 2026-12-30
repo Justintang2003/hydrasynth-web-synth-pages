@@ -1,5 +1,7 @@
 # Hydrasynth WebSynth 用户手册
 
+**语言 / Language：** 中文 | [English](./README.en.md)
+
 **在浏览器中即开即用的 Hydrasynth 实验性软合成器与现代化可视化编辑器**
 
 > [!NOTE]
