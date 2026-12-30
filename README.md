@@ -4,6 +4,7 @@ Prebuilt static web distribution for **Hydrasynth WebSynth** (AudioWorklet soft 
 
 - **Live site**: https://justintang2003.github.io/hydrasynth-web-synth-pages/
 - **Demo mode**: https://justintang2003.github.io/hydrasynth-web-synth-pages/?demo
+- **Manual**: [图文用户手册（中文）](./manual/README.md)
 - **Browser support**: Chrome / Edge / Firefox (Safari has no Web MIDI; soft synth playback still works in browser).
 - **Note**: This repo hosts only the sanitized static build (`dist/` without `banks-deluxe/`). Local-only bridges (Tutor AI dev proxy and optional local hardware audio bridge) are not active on static hosting.
 
