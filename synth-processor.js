@@ -1027,6 +1027,8 @@ class SVF {
     this.t7Cn = -1
     this.t7Mult = 0.57
     this.t7Gain = 1
+    this.bp8Cn = -1
+    this.bp8Mult = 1
   }
   reset() {
     this.ic1eq = 0; this.ic2eq = 0
@@ -1338,16 +1340,34 @@ class SVF {
       }
     } else if (type === 8 || type === 9) {
       if (type === 8) {
-        // BP 3-Ler: true 2-pole SVF tap calibrated to out/filter-hw (unchanged)
-        const f3 = clamp(f * 0.85, 20, sr * 0.43)
-        const k = clamp(1.12 - 2.00 * r, 0.035, 1.8)
-        if (nl) {
-          const u = tanhApprox(s * (1 + d * 1.0)) / (1 + d * 0.25)
-          svfRun(u, f3, k, sr, this.lad3, 0)
-        } else {
-          svfRun(s, f3, k, sr, this.lad3, 0)
+        // DSP 9J BP 3-Ler: state-saturated 2-pole TPT SVF calibrated to batch-9j-bp3-hw
+        // (14 res x drive probes + blind validation) and batch-9j-hw (DR B087).
+        // Cutoff tracks hardware upward span above cn=0.5 and downward shift with resonance;
+        // piecewise damping matches measured r=0..0.94 slope; tanhApprox feedback saturation
+        // caps high-Q/high-drive overload without distorting the linear r=0 passband.
+        const cn8 = clamp(cutoffNorm, 0, 1)
+        if (cn8 !== this.bp8Cn) {
+          this.bp8Cn = cn8
+          this.bp8Mult = cn8 <= 0.5 ? 1.0 : Math.pow(2.8 / 1.23, (cn8 - 0.5) / 0.2266)
         }
-        out = _svfOut.bp * 0.85
+        const f3 = clamp(f * this.bp8Mult * Math.max(0.72, 1.235 - 0.78 * r), 20, sr * 0.43)
+        const k = clamp(
+          r <= 0.25 ? 1.06 - 0.88 * r : (r <= 0.50 ? 0.84 - 2.84 * (r - 0.25) : 0.13 - 0.60 * (r - 0.50)),
+          0.02, 1.8,
+        )
+        const g = Math.tan(Math.PI * Math.min(f3, sr * 0.45) / sr)
+        const a1 = 1 / (1 + g * (g + k))
+        const a2 = g * a1
+        const a3 = g * a2
+        const ic1 = this.lad3[0]
+        const ic2 = this.lad3[1]
+        const v3 = s - ic2
+        const v1 = a1 * ic1 + a2 * v3
+        const v2 = ic2 + a2 * ic1 + a3 * v3
+        const sat1 = tanhApprox(v1 * 0.50) * 2.0
+        this.lad3[0] = 2 * sat1 - ic1
+        this.lad3[1] = 2 * v2 - ic2
+        out = sat1 * 1.05
       } else {
         // DSP 8Y HP 3-Ler calibrated on batch-8y-hw (cut/res/drive/keytrack saw probes):
         // hardware cutoff multiplier has a low-cut deadzone below cn~0.31 and rises through
