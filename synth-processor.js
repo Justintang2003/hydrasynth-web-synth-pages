@@ -588,9 +588,11 @@ function keytrackSemisPerOctave(raw) {
 
 // Osc Bit Reduction (aligned to CHOICE_TABLES[21] + Batch 9B H128 HW capture):
 //   [0:"Off", 1:"16", 2:"12", 3:"10", 4:"9", 5:"8", 6:"7", 7:"6", 8:"5", 9:"4", 10:"3", 11:"2"]
-// Hardware uses a mid-riser quantizer with ~4.1x headroom (step = H / 2^(bits-1)) and maps
-// exact/near-zero plateaus (e.g. PW-Orig wet=1024) to the lower riser via a small bias (0.01).
-// Off (bit===0) is a strict pass-through. Quantization runs post-Mutant on osc0/osc1.
+// Hardware uses a floor-truncation quantizer (no +0.5 mid-riser centering) with ~4.1x headroom
+// (step = H / 2^(bits-1)) and maps exact/near-zero plateaus (e.g. PW-Orig wet=1024) to the lower
+// step via a small bias (0.01). The resulting -step/2 DC offset is stripped on AC-coupled mixer
+// outputs, while RingMod AM-modulates it onto the carrier (verified on batch-9e-probes-hw).
+// Off (bit===0) is a strict pass-through. Mixer runs post-Mutant; RingMod taps pre-Mutant post-BitRedux.
 const BIT_REDUX_HALF_STEPS = [0, 32768, 2048, 512, 256, 128, 64, 32, 16, 8, 4, 2]
 const BIT_REDUX_HEADROOM = 4.1
 const BIT_REDUX_ZERO_BIAS = 0.01
@@ -599,7 +601,7 @@ function applyBitReduction(x, bit) {
   if (b === 0) return x
   const half = BIT_REDUX_HALF_STEPS[b]
   const step = BIT_REDUX_HEADROOM / half
-  return (Math.floor((x - BIT_REDUX_ZERO_BIAS) / step) + 0.5) * step
+  return Math.floor((x - BIT_REDUX_ZERO_BIAS) / step) * step
 }
 
 // Voice stereo positions (Manual p.76): Rotate/Random spread voices linearly L->R;
@@ -1158,26 +1160,33 @@ class SVF {
     // with HW-calibrated high-drive curve (d=0->0 dB, d=0.5->+1.4 dB, d=1->+8.0 dB) for Ladder24/Fat24.
     const drvG = 1 + d * 3.5
     const drvComp = d > 0.003 ? (1 / Math.pow(drvG, 0.35)) * Math.pow(10, (d * d * 10.5 - d * 2.5) / 20) : 1
-    let s = preDrive && d > 0.003 ? tanhApprox(x * drvG) * drvComp : x
+    // DSP 9G: LP Ladder 12 (type===0) uses 4x saturation headroom (s=0.25) with small-signal
+    // compensation to eliminate WavStack crest intermodulation (A008 20-250 Hz -18.6..-20.1 dB);
+    // all other filter models stay bit-exact on the existing tanh(x * drvG) * drvComp curve.
+    let s = preDrive && d > 0.003
+      ? (type === 0 ? tanhApprox(x * 0.25 * drvG) * drvComp * 4.0 : tanhApprox(x * drvG) * drvComp)
+      : x
     if (!Number.isFinite(s)) s = 0
     let out = s
     const nl = d > 0.003 || r > 0.55
     const sat = d * 0.85 + Math.max(0, r - 0.55) * 0.9
 
     if (type === 0) {
-      // LP Ladder 12: 2-pole SVF calibrated to out/filter-hw (res=0/256/512/800) + LDR12 P0 low-end anchors
+      // LP Ladder 12: 2-pole SVF calibrated to out/filter-hw (res=0/256/512/800) + LDR12 P0 low-end anchors.
+      // DSP 9G: drive-coupled linear Q-damping (+1.80 * d * r^2) tames high-res drive peaks (C075 dPk +2.78->+0.18,
+      // B003 dPk +5.11->+2.70) while leaving d=0/r=0 exact and avoiding odd-harmonic explosion on B003 (hRmse ~7.2).
       const f0 = clamp(f * ldr12CutoffMul(cutoffNorm), 20, sr * 0.43)
-      const k = clamp(1.68 - 1.92 * r, 0.11, 2.0)
+      const k = clamp(1.68 - 1.92 * r + (d > 0.003 ? 1.80 * d * r * r : 0), 0.11, 2.0)
       svfRun(s, f0, k, sr, this.lad2, 0)
-      let y = _svfOut.lp
-      if (d > 0.003) y = tanhApprox(y * (1 + d * 1.5)) / (1 + d * 0.2)
+      const y = _svfOut.lp
+      // DSP 9F: remove duplicate internal post-SVF tanh on type===0 (HW batch-9e-probes-hw
+      // confirmed LP Ladder 12 is single-stage: Pre uses preDrive tanh; Post uses shared :1430 tanh).
       out = y * (1.03 + r * 0.28)
-      // DSP LDR12 P1: replace the old -6.3 dB low-drive bell with a calibrated smooth drive-level
-      // curve. Target = HW cut=256 sweep (+0.45/+4.61/+9.34/+15.36 dB at d=.242/.5/.695/1);
-      // _nb is the fitted P0 preDrive+post-tanh baseline gain in dB (0 at d=0), so the net output
-      // follows the HW sweep while keeping saturation harmonics intact. d=0 strictly bypassed.
+      // DSP LDR12 P1 + 9F + 9G: recalibrated smooth drive-level trim for single-stage s=0.25 headroom.
+      // Target = HW cut=256 Pre sweep (+0.45/+4.61/+9.34/+15.36 dB at d=.242/.5/.695/1);
+      // nbDb is the fitted s=0.25 baseline gain in dB (0 at d=0). d<=0.003 strictly bypassed.
       if (d > 0.003) {
-        const nbDb = d * (23.8154 + d * (-14.7659 + d * (14.202 - d * 8.308)))
+        const nbDb = d * (15.97 + d * (-10.9475 + d * (17.1366 - d * 5.8458)))
         out *= Math.pow(10, (ldr12DriveTargetDb(d) - nbDb) / 20)
       }
     } else if (type === 1) {
@@ -1427,7 +1436,9 @@ class SVF {
     } else {
       out = this.stepSVF(s, f, r, sr).lp
     }
-    if (!preDrive && d > 0.003) out = tanhApprox(out * drvG) * drvComp
+    if (!preDrive && d > 0.003) {
+      out = type === 0 ? tanhApprox(out * 0.25 * drvG) * drvComp * 4.0 : tanhApprox(out * drvG) * drvComp
+    }
     // Per-model Filter 1 Drive level compensation (HW RMS calibrated; zero-drive strictly bypassed).
     // m = midpoint (d=0.5) dB trim, e = full-drive (d=1) dB trim; cached gain avoids per-sample pow.
     if (d > 0 && (type === 1 || type === 3 || type === 5)) {
@@ -2370,6 +2381,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         v.sostenuto = false
         v.glideActive = false
         v.ctrlReady = false
+        v.smInit.fill(0)
         v.ctrlAmpGain = 0
         v.ampGainCur = 0
         v.ampGainStep = 0
@@ -3136,6 +3148,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       v.held = false
       v.sustained = false
       v.sostenuto = false
+      v.smInit.fill(0)
       v.ctrlAmpGain = 0
       v.ampGainCur = 0
       v.ampGainStep = 0
@@ -3400,11 +3413,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       (this.sostNotes.has(`${ch}:${note}`) || this.sostNotes.has(`0:${note}`))
     v.active = true
     if (!monoLegato && !wasSounding) {
-      // Fresh trigger starts the per-sample amp ramp from zero (no envelope step click).
-      // Legato re-triggers and stolen sounding voices keep their current ramp value.
+      // Fresh trigger starts the per-sample amp ramp from zero (no envelope step click)
+      // and clears smoothing init flags so stale values from a retired voice cannot sweep.
+      // Legato re-triggers and stolen sounding voices keep their current ramp & smoothing state.
       v.ampGainCur = 0
       v.ampGainStep = 0
       v.ampGainRem = 0
+      v.smInit.fill(0)
     }
     v.age = ++this.globalAge
     if (!monoLegato) {
@@ -4176,6 +4191,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           v.ctrlAmpGain = 0
           v.active = false
           v.ctrlReady = false
+          v.smInit.fill(0)
           continue
         }
         // Envelope reached idle while still audible: fade target to 0 over this block,
@@ -4574,8 +4590,9 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     let mut = raw
     if (mode === 0) {
       // FM-Linear: free-running modulator phase accumulator (fixes non-integer ratios like r=256 / 0.60x)
+      const fmDt = dt * ratio
       const fmPh = v.mutFmPhase[mIdx - 1]
-      v.mutFmPhase[mIdx - 1] = (fmPh + dt * ratio) % 1
+      v.mutFmPhase[mIdx - 1] = (fmPh + fmDt) % 1
       let modSig = this.readFmSource(mc.srcFm, fmPh, 1, v)
       const prev = Number.isFinite(v.mutPrev[mIdx - 1]) ? v.mutPrev[mIdx - 1] : 0
       // DSP 8J (verified on HW A006 + j_a006_mut3_fb0/win0/win0_fb0):
@@ -4584,8 +4601,17 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       // 4-8k -83.5 vs -89.3) in line with HW while keeping srcFm=0/1 fb=0 (B082/C035) exact.
       if (feedback > 0.001) modSig += prev * feedback * 0.20
       modSig = clamp(modSig, -4, 4)
+      // DSP 9I: smoothstep Nyquist taper when modulator frequency approaches Nyquist
+      // (fmDt in [0.35, 0.46], i.e. 16.8..22.08 kHz @ 48 kHz). Keeps low/mid notes and
+      // all diag-12 / old24 presets (max fmDt=0.335) bit-exact while eliminating severe
+      // phase-wrap ghost aliasing on extreme high-note ratios (e.g. Del A012 C7 r=1013).
+      let mTaper = 1
+      if (fmDt > 0.35) {
+        const u = clamp((0.46 - fmDt) / 0.11, 0, 1)
+        mTaper = u * u * (3 - 2 * u)
+      }
       // Hardware calibrated index: beta_rad ~= 12.0 * depth -> cycles = beta/(2pi) ~= 1.91 * depth
-      const index = depth * (1.91 + win * 0.45)
+      const index = depth * (1.91 + win * 0.45) * mTaper
       const offCycles = clamp(modSig * index, -3.2, 3.2)
       // Constant per-note bandlimit factor tied to FM index (NOT |offCycles|):
       // avoids peak-slew under-limiting at modSig zero crossings and mid-cycle mip switching
@@ -5834,8 +5860,10 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           v.ctrlMutWetT[0] < 0.002 && v.ctrlMutWetT[1] < 0.002 &&
           (!si[SM_MUT_WET] || sv[SM_MUT_WET] < 0.002) && (!si[SM_MUT_WET + 1] || sv[SM_MUT_WET + 1] < 0.002)
         let s0 = this.sampleOscCached(osc0, dt0, ph0, 1, scan0, wIdx0, hi0)
-        // Keep RingMod Osc1 tap pre-Mutant (pending dedicated RingMod HW probe).
-        const rawS0 = Number.isFinite(s0) ? s0 : 0
+        // RingMod Osc1 tap is pre-Mutant, post-BitRedux (verified on HW batch-9e-probes-hw).
+        let rawS0 = Number.isFinite(s0) ? s0 : 0
+        if (osc0.bit > 0) rawS0 = applyBitReduction(rawS0, osc0.bit)
+        if (!Number.isFinite(rawS0)) rawS0 = 0
         s0 = this.applyMutant(s0, ph0, dt0, 1, v, osc0, scan0, mut0, v.ctrlMutDepthT[0], v.ctrlMutWetT[0], wIdx0)
         s0 = this.applyMutant(s0, ph0, dt0, 2, v, osc0, scan0, mut1, v.ctrlMutDepthT[1], v.ctrlMutWetT[1], wIdx0, mut0)
         if (osc0.bit > 0) s0 = applyBitReduction(s0, osc0.bit)
@@ -5859,8 +5887,10 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           v.ctrlMutWetT[2] < 0.002 && v.ctrlMutWetT[3] < 0.002 &&
           (!si[SM_MUT_WET + 2] || sv[SM_MUT_WET + 2] < 0.002) && (!si[SM_MUT_WET + 3] || sv[SM_MUT_WET + 3] < 0.002)
         let s1 = this.sampleOscCached(osc1, dt1, ph1, 1, scan1, wIdx1, hi1)
-        // Keep RingMod Osc2 tap pre-Mutant (pending dedicated RingMod HW probe).
-        const rawS1 = Number.isFinite(s1) ? s1 : 0
+        // RingMod Osc2 tap is pre-Mutant, post-BitRedux (verified on HW batch-9e-probes-hw).
+        let rawS1 = Number.isFinite(s1) ? s1 : 0
+        if (osc1.bit > 0) rawS1 = applyBitReduction(rawS1, osc1.bit)
+        if (!Number.isFinite(rawS1)) rawS1 = 0
         s1 = this.applyMutant(s1, ph1, dt1, 3, v, osc1, scan1, mut2, v.ctrlMutDepthT[2], v.ctrlMutWetT[2], wIdx1)
         s1 = this.applyMutant(s1, ph1, dt1, 4, v, osc1, scan1, mut3, v.ctrlMutDepthT[3], v.ctrlMutWetT[3], wIdx1, mut2)
         if (osc1.bit > 0) s1 = applyBitReduction(s1, osc1.bit)
@@ -5895,7 +5925,7 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
           let rDepth = rt
           if (!si[SM_RING_DEPTH]) { si[SM_RING_DEPTH] = 1; sv[SM_RING_DEPTH] = rt }
           else { rDepth = sv[SM_RING_DEPTH] + (rt - sv[SM_RING_DEPTH]) * smMix; sv[SM_RING_DEPTH] = rDepth }
-          // CHOICE_TABLES[33] / Manual p.41: 0..2=Osc1..3 (raw pre-Mutant), 3=Noise, 4..7=Mutant1..4, 8..9=ModIn1..2 (0 offline).
+          // CHOICE_TABLES[33] / Manual p.41: 0..2=Osc1..3 (pre-Mutant, post-BitRedux), 3=Noise, 4..7=Mutant1..4, 8..9=ModIn1..2 (0 offline).
           const a = rSrc1 === 0 ? rawS0 : rSrc1 === 1 ? rawS1 : rSrc1 === 2 ? s2
             : rSrc1 === 3 ? nSig : (rSrc1 >= 4 && rSrc1 <= 7) ? v.mutOut[rSrc1 - 4] : 0
           const b = rSrc2 === 0 ? rawS0 : rSrc2 === 1 ? rawS1 : rSrc2 === 2 ? s2
