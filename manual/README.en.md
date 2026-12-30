@@ -41,7 +41,7 @@
 | **Arp Off + Latch hold** | Varies by mode | No soft-keyboard hold | Direct **`Latch`** toggle; holds chords/notes **even when the Arp is off** |
 | **VOICES header controls** | Nested inside Voice menu | Buried in card dialogs | Direct header controls for **`PB`** (`0–24 st`) and **`Vib`** (`0.0–12.0`) |
 | **Virtual patch cables** | None | None | Canvas 2D **`Show Patching`**, color-coded by `Matrix` / `Macro` / `Built-in` with category cycling |
-| **Mod Matrix layout** | 32-slot paged list | Cramped sparse table or blank grid | **Fixed-pitch cross-grid**, empty/sparse/dense states, sticky headers, and decluttered color hierarchy |
+| **Mod Matrix layout** | 32-slot paged list | Cramped sparse table or page overflow on dense patches | **Container-locked scroll + adaptive columns (`92–148px`)**, leak-free sticky headers, three states, collapsible **`Active Routes`** rail |
 | **Hardwired module routes** | Scattered across Filter/Amp pages | Hidden from the matrix | **10 `Hardwired` routes always visible** (including dashed `0` state, `Vel→Env` tags, and `HW` collision badges) |
 | **Local patches & `.syx`** | External transfer tools | Single open/save only | **`My Patches`** local library (`MY` badge, search, categories, rename, confirmed delete, batch `.syx` import/export) |
 | **BPM Sync switching** | Loses old timing context | Often shows `? (raw)` | **12 switches / 42 paired fields** auto-convert to the nearest value at the current BPM |
@@ -143,16 +143,25 @@ No MIDI controller handy? Click **`KB Play`** in the top-right bar to play with 
 
 Click **`MOD MATRIX`** in the top navigation bar (or press **`2`**) to open the redesigned cross-grid matrix. Compared to a flat 32-slot list, it prioritizes **readability, completeness, and accident prevention**.
 
-### 5.1 Fixed-Pitch Grid, Three States & Decluttered Hierarchy
+### 5.1 Container-Locked Scrolling, Adaptive Columns & Hierarchy
 
-- **Fixed-pitch cells**: cell width and row height stay uniform whether you have 1 route or 20 — sparse patches never stretch into awkward wide bars.
-- **Sticky headers & corner cell**: row targets and column sources remain pinned while scrolling dense patches horizontally or vertically.
+- **Contained scroll & leak-free sticky axes**: dense patches (15–17+ source columns, 20+ rows) scroll strictly inside the matrix frame without overflowing the page. Row targets (`156px`), source headers, and the top-left corner stay solidly pinned with zero bleed-through.
+- **Adaptive column width (`92–148px`)**: columns scale smoothly to fill available space — sparse patches (such as `Init`) expand comfortably up to `148px`, while ultra-wide patches compact cleanly to `92px` with horizontal scrolling inside the matrix container.
 - **Focused color hierarchy**:
   - Solid orange is reserved strictly for the primary **`+ Add Route`** action.
   - Subtle top borders and cyan focus outlines clearly distinguish selection, tracing, and upstream/downstream paths.
-  - Positive depth renders as an orange bar and negative depth as a cyan bar for instant polarity recognition.
+  - Positive depth renders in warm orange and negative depth in cyan for instant polarity recognition.
 
-### 5.2 10 Always-Visible `Hardwired` Module Routes
+### 5.2 Collapsible `Active Routes` Side Rail (Drag & Inline Typing)
+
+A collapsible **`Active Routes (N/32)`** panel sits beside the matrix and toggles from the toolbar **`Routes (N)`** button (persisted in browser storage; automatically stacks beneath the matrix on narrow viewports `< 1180px`):
+
+- **Bidirectional highlight & locate**: hovering or clicking a rail row highlights the corresponding matrix cell and upstream/downstream trace chain; clicking selects the row (`.is-selected`) and smoothly scrolls inside the matrix container to locate the cell without jumping the page.
+- **Vertical drag to adjust Depth**: drag any non-button area of a route row vertically (`3px` threshold distinguishes click vs. drag) to edit depth live — hold **`Shift`** for fine adjustment, grouped as a single Undo step.
+- **Double-click value to type**: double-click a row's depth value to open an auto-selected inline input with zero row-height jitter (`-128.0` to `128.0`). Press `Enter` or blur to commit, `Esc` to cancel; invalid values safely revert.
+- **Quick actions & matched polarity**: each row includes **`M`** (temporary mute; editing depth auto-unmutes) and **`×`** (clear slot), using the same orange/cyan polarity colors as the grid.
+
+### 5.3 10 Always-Visible `Hardwired` Module Routes
 
 Hydrasynth includes **10 built-in hardwired modulation routes** (`Env 1`, `LFO 1`, `LFO 2`, `Keytrack`, and `Vel Env` hardwired to Filter 1 Cutoff, Filter 2 Cutoff, and Amp Level). They are easy to overlook when troubleshooting why a sound moves:
 
@@ -164,9 +173,9 @@ Hydrasynth includes **10 built-in hardwired modulation routes** (`Env 1`, `LFO 1
 
 ![Default 10 Hardwired routes in Mod Matrix on Init patch](./images/05-mod-matrix-hardwired-init.png)
 
-*Figure 5: Opening `MOD MATRIX` on the `Init` patch with `Hardwired` enabled shows the 3×5 grid with all 10 built-in routes (`Keytrack = +50%`, 9 dashed zero-value routes, and `Vel→Env` labels).*
+*Figure 5: Opening `MOD MATRIX` on the `Init` patch with `Hardwired` and the `Active Routes (0/32)` rail enabled shows the adaptive 3×5 grid with all 10 built-in routes (`Keytrack = +50%`, 9 dashed zero-value routes, and `Vel→Env` labels).*
 
-### 5.3 Same-Cell Collision: Cool-Silver `HW` Badge
+### 5.4 Same-Cell Collision: Cool-Silver `HW` Badge
 
 When you add a regular Mod Matrix slot that shares the **same source and target** as a `Hardwired` route (e.g., adding `#1` at `Filt 1 Cutoff × Env 1`), neither route hides or overwrites the other:
 
@@ -176,9 +185,9 @@ When you add a regular Mod Matrix slot that shares the **same source and target*
 
 ![Mod Matrix same-cell collision with HW badge](./images/06-mod-matrix-collision.png)
 
-*Figure 6: Adding Matrix slot `#1` at `Filt 1 Cutoff × Env 1` shows the Matrix value (`40.0`) in the main cell while keeping the cool-silver `HW 0` badge along the bottom.*
+*Figure 6: Adding Matrix routes including slot `#1` at `Filt 1 Cutoff × Env 1` shows the Matrix value in the main cell while keeping the cool-silver `HW 0` badge along the bottom; the `Active Routes` rail mirrors slots, paths, polarity-colored depths, and quick `M`/`×` buttons.*
 
-### 5.4 Empty-State Guidance & Pinning
+### 5.5 Empty-State Guidance & Pinning
 
 When a patch has no active Matrix slots and **`Hardwired`** is switched off, a clean **left-aligned empty-state guide** helps you get started immediately:
 
@@ -187,7 +196,7 @@ When a patch has no active Matrix slots and **`Hardwired`** is switched off, a c
 
 ![Mod Matrix empty state guide](./images/07-mod-matrix-empty.png)
 
-*Figure 7: Turning `Hardwired` off with no active slots reveals the left-aligned empty-state guide with `+ Pin Source` and `+ Pin Target` actions.*
+*Figure 7: Turning `Hardwired` off with no active slots reveals the left-aligned empty-state guide (`+ Pin Source` and `+ Pin Target`) beside the `Active Routes (0/32)` empty panel.*
 
 ---
 
@@ -219,7 +228,7 @@ Click **`● Tutor`** in the top-right corner to open the **Hydrasynth AI Tutor*
 
 ### 7.1 Clean Layout & Global Step Animation Toggle
 
-- **Single-line header + compact toolbar**: includes mode switching, `预设 (10)` / built-in tutorial presets, and compact actions that keep the main synth canvas unobstructed.
+- **Single-line header + compact toolbar**: includes mode switching, `Presets (10)` built-in tutorial menu, and compact actions that keep the main synth canvas unobstructed; all **10 built-in tutorial presets** include detailed bilingual (EN/ZH) patch-deconstruction step descriptions grounded in real parameter values.
 - **Structured step cards**: each card provides an independent **`Execute`** button, `⋯` menu, clear parameter summaries, and live progress (`0/4`).
 - **Global step animation toggle**:
   - **ON (default)**: animates knobs and modulation routes one parameter at a time — great for learning and demos.
