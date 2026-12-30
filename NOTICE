@@ -1,0 +1,92 @@
+hydrasynth-editor
+
+The Hydrasynth SysEx protocol, patch format and corrected NRPN tables this
+project builds on were reverse engineered by Sean Luke and contributors for
+Edisyn (https://github.com/eclab/edisyn, edisyn/synth/asmhydrasynth/info/):
+
+  Copyright 2023 by Sean Luke
+  Licensed under the Apache License, Version 2.0 (full text in LICENSES/Apache-2.0.txt)
+  http://www.apache.org/licenses/LICENSE-2.0
+
+src/params/generated.ts is generated from that driver (its parameter layout,
+ranges, display strings and NRPN encodings, extracted by running it;
+tools/edisyn-extract/ names the exact commit).
+src/params/fxPresets.generated.ts is generated from the same driver's source (its FX preset
+names and values, tools/generateFxPresets.ts).
+
+test/fixtures/sawexpressive.syx.hex is the "Sawpressive GD" dump from Edisyn's
+Decode.java, converted to hex text.
+
+public/waves/ holds Thierry Rochebois Zic's Hydrasynth wave images, CC BY 4.0, as cut and
+colour-inverted by Sean Luke for Edisyn; see public/waves/README.txt.
+src/ui/waveFeatures.generated.ts is measured from those images (tools/analyzeWaves.ts):
+each wave's harmonic levels and roughness as the pictures show them.
+public/waves-plain/ holds the same images with the wave's name removed (tools/stripWaveNames.ts),
+CC BY 4.0 as well; the editor shows them only until public/wave-cycles.json has loaded.
+public/wave-cycles.json holds one cycle per wave recorded from the synth's audio output
+(tools/recordWaves.ts, tools/recordPhases.ts, tools/extractCycles.ts), drawn in the colours of those images: their
+line colour and harmonic bars (CC BY 4.0).
+
+public/pronunciations.txt is generated (tools/buildPronunciations.ts) from the CMU Pronouncing
+Dictionary (https://github.com/cmusphinx/cmudict):
+
+  Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+     The contents of this file are deemed to be source code.
+
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+
+  This work was supported in part by funding from the Defense Advanced
+  Research Projects Agency, the Office of Naval Research and the National
+  Science Foundation of the United States of America, and by member
+  companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+  the contributions of many volunteers to the expansion and improvement of
+  this dictionary.
+
+  THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+  ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+  THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+  PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+  NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The speech patch's sound lengths (src/ui/speechPatch.ts LENGTHS) are measured from eSpeak NG's
+output (tools/espeak.ts, tools/espeakTimings.c); eSpeak NG itself is not included.
+
+The icons in src/app/icons.tsx (hard-drive-download, folder-open, circle, menu,
+undo-2, redo-2) are Lucide's
+(https://lucide.dev):
+
+  Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather
+  (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+  Licensed under the ISC License (full text in LICENSES/ISC.txt).
+
+The fonts Barlow and Barlow Condensed (bundled through @fontsource/barlow and
+@fontsource/barlow-condensed):
+
+  Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
+  Licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org,
+  full text in LICENSES/OFL-1.1.txt)
+
+Bundled libraries, each under the MIT License (full text in LICENSES/MIT.txt):
+
+  React, React DOM, scheduler: Copyright (c) Facebook, Inc. and its affiliates.
+  use-sync-external-store: Copyright (c) Meta Platforms, Inc. and affiliates.
+  Zustand: Copyright (c) 2019 Paul Henschel.
+
+Hydrasynth is a trademark of Ashun Sound Machines (ASM). This editor is not affiliated with
+or endorsed by ASM.

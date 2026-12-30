@@ -32,4 +32,4 @@
 
 ## 致谢与声明
 
-基于 [privatepublic-de/hydrasynth-editor](https://github.com/privatepublic-de/hydrasynth-editor) 与 Sean Luke 的 [Edisyn](https://github.com/eclab/edisyn) 构建。本项目为实验性社区项目，与 Ashun Sound Machines（ASM）无官方隶属关系。
+基于 [privatepublic-de/hydrasynth-editor](https://github.com/privatepublic-de/hydrasynth-editor) 与 Sean Luke 的 [Edisyn](https://github.com/eclab/edisyn) 构建。本项目基于 MIT 协议开源，完整许可与第三方署名请参阅 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)（许可全文位于 `./LICENSES/`）。本项目为实验性社区项目，与 Ashun Sound Machines（ASM）无官方隶属关系。

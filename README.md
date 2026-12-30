@@ -32,4 +32,4 @@
 
 ## Credits & Disclaimer
 
-Based on [privatepublic-de/hydrasynth-editor](https://github.com/privatepublic-de/hydrasynth-editor) and Sean Luke's [Edisyn](https://github.com/eclab/edisyn). This is an experimental community project and is not affiliated with or endorsed by Ashun Sound Machines (ASM).
+Based on [privatepublic-de/hydrasynth-editor](https://github.com/privatepublic-de/hydrasynth-editor) and Sean Luke's [Edisyn](https://github.com/eclab/edisyn). Licensed under MIT — see [LICENSE](./LICENSE) and [NOTICE](./NOTICE) (including third-party license texts under `./LICENSES/`). This is an experimental community project and is not affiliated with or endorsed by Ashun Sound Machines (ASM).
