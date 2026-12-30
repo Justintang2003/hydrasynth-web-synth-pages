@@ -225,7 +225,7 @@ Click **`● Tutor`** in the top-right corner to open the **Hydrasynth AI Tutor*
   - **ON (default)**: animates knobs and modulation routes one parameter at a time — great for learning and demos.
   - **OFF**: applies all parameters and routes in a step instantaneously with **identical final sound**, ideal for fast patch building.
 
-![AI Tutor panel](./images/09-tutor-panel.png)
+![AI Tutor panel](./images/09-tutor-panel-en.png)
 
 *Figure 9: The AI Tutor panel with a built-in Lo-Fi Pad tutorial loaded, showing the single-line header, compact toolbar, animation toggle, and structured step cards.*
 
@@ -244,7 +244,7 @@ On static hosting with no backend proxy, the Tutor runs directly in your browser
 - **Fetch available models + searchable dropdown**: click **Fetch** next to the `Model` field to load available models from your configured base URL into a searchable dropdown (manual model entry always remains supported, and a failed fetch never clears your typed model name).
 - **Connection test & CORS hints**: verify endpoint, model, and key in one click with clear CORS troubleshooting feedback when needed.
 
-![AI Tutor BYOK settings and searchable model dropdown](./images/10-tutor-byok-models.png)
+![AI Tutor BYOK settings and searchable model dropdown](./images/10-tutor-byok-models-en.png)
 
 *Figure 10: Static BYOK settings with the searchable model dropdown populated via a simulated local response (no real API key entered).*
 
