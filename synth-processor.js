@@ -253,6 +253,53 @@ function fft512(re, im, inverse) {
   }
 }
 
+// DSP 9L P2: optional 1024-pt FFT for lvl=0 of hires sidecar waves (H1..H511 @ C2 -> full 22 kHz).
+const MIP_N_HI = 1024
+const FFT1024_BITS = 10
+const FFT1024_REV = new Uint16Array(MIP_N_HI)
+for (let i = 0; i < MIP_N_HI; i++) {
+  let r = 0
+  for (let b = 0; b < FFT1024_BITS; b++) r = (r << 1) | ((i >> b) & 1)
+  FFT1024_REV[i] = r
+}
+const FFT1024_COS = new Float64Array(MIP_N_HI / 2)
+const FFT1024_SIN = new Float64Array(MIP_N_HI / 2)
+for (let i = 0; i < MIP_N_HI / 2; i++) {
+  FFT1024_COS[i] = Math.cos(-TWO_PI * i / MIP_N_HI)
+  FFT1024_SIN[i] = Math.sin(-TWO_PI * i / MIP_N_HI)
+}
+
+function fft1024(re, im, inverse) {
+  for (let i = 0; i < MIP_N_HI; i++) {
+    const j = FFT1024_REV[i]
+    if (j > i) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr
+      const ti = im[i]; im[i] = im[j]; im[j] = ti
+    }
+  }
+  for (let size = 2; size <= MIP_N_HI; size <<= 1) {
+    const half = size >> 1
+    const step = MIP_N_HI / size
+    for (let i = 0; i < MIP_N_HI; i += size) {
+      for (let k = 0; k < half; k++) {
+        const c = FFT1024_COS[k * step]
+        const s = (inverse ? -1 : 1) * FFT1024_SIN[k * step]
+        const a = i + k
+        const b = a + half
+        const tre = re[b] * c - im[b] * s
+        const tim = re[b] * s + im[b] * c
+        re[b] = re[a] - tre
+        im[b] = im[a] - tim
+        re[a] += tre
+        im[a] += tim
+      }
+    }
+  }
+  if (inverse) {
+    for (let i = 0; i < MIP_N_HI; i++) { re[i] /= MIP_N_HI; im[i] /= MIP_N_HI }
+  }
+}
+
 function fallbackCycle(w) {
   const out = new Float32Array(MIP_N)
   for (let i = 0; i < MIP_N; i++) {
@@ -285,6 +332,42 @@ function fallbackCycle(w) {
 }
 
 function buildMipLevels(cycle) {
+  // DSP 9L P2: when a 1024-pt hires sidecar cycle is supplied, keep lvl=0 at 1024 pts
+  // (full H1..H511 bandwidth below ~C3) and spectrally truncate to 512 pts for lvl=1..9.
+  if (cycle && cycle.length === MIP_N_HI) {
+    const reHi = new Float64Array(MIP_N_HI)
+    const imHi = new Float64Array(MIP_N_HI)
+    for (let i = 0; i < MIP_N_HI; i++) reHi[i] = cycle[i]
+    fft1024(reHi, imHi, false)
+    const lvl0 = new Float32Array(MIP_N_HI)
+    for (let i = 0; i < MIP_N_HI; i++) lvl0[i] = cycle[i]
+    // Build alias-free 512-pt base spectrum (<= 255 harmonics) for lvl=1..9.
+    const re = new Float64Array(MIP_N)
+    const im = new Float64Array(MIP_N)
+    re[0] = reHi[0] * 0.5
+    im[0] = imHi[0] * 0.5
+    for (let k = 1; k < MIP_N / 2; k++) {
+      re[k] = reHi[k] * 0.5
+      im[k] = imHi[k] * 0.5
+      re[MIP_N - k] = reHi[MIP_N_HI - k] * 0.5
+      im[MIP_N - k] = imHi[MIP_N_HI - k] * 0.5
+    }
+    const levels = [lvl0]
+    for (let lvl = 1; lvl <= MIP_MAX_LEVEL; lvl++) {
+      const h = MIP_LIMITS[lvl]
+      const lr = new Float64Array(MIP_N)
+      const li = new Float64Array(MIP_N)
+      for (let k = 0; k < MIP_N; k++) {
+        const kk = k <= MIP_N / 2 ? k : MIP_N - k
+        if (kk <= h) { lr[k] = re[k]; li[k] = im[k] }
+      }
+      fft512(lr, li, true)
+      const out = new Float32Array(MIP_N)
+      for (let i = 0; i < MIP_N; i++) out[i] = lr[i]
+      levels.push(out)
+    }
+    return levels
+  }
   const re = new Float64Array(MIP_N)
   const im = new Float64Array(MIP_N)
   if (cycle && cycle.length > 1) {
@@ -1029,6 +1112,7 @@ class SVF {
     this.t7Gain = 1
     this.bp8Cn = -1
     this.bp8Mult = 1
+    this.bp8Lp = 0
   }
   reset() {
     this.ic1eq = 0; this.ic2eq = 0
@@ -1043,6 +1127,7 @@ class SVF {
     this.driveCompType = -1
     this.driveCompD = -1; this.driveCompR = -1; this.driveCompGain = 1
     this.ladLiftD = -1; this.ladLiftCn = -1; this.ladLiftGain = 1
+    this.bp8Lp = 0
   }
   resetF1States() {
     this.lad2.fill(0); this.lad3.fill(0); this.lad4.fill(0)
@@ -1054,6 +1139,7 @@ class SVF {
     this.driveCompType = -1
     this.driveCompD = -1; this.driveCompR = -1; this.driveCompGain = 1
     this.ladLiftD = -1; this.ladLiftCn = -1; this.ladLiftGain = 1
+    this.bp8Lp = 0
   }
   stepSVF(x, freqHz, res, sr) {
     const g = Math.tan(Math.PI * clamp(freqHz, 20, sr * 0.43) / sr)
@@ -1364,10 +1450,21 @@ class SVF {
         const v3 = s - ic2
         const v1 = a1 * ic1 + a2 * v3
         const v2 = ic2 + a2 * ic1 + a3 * v3
-        const sat1 = tanhApprox(v1 * 0.50) * 2.0
+        const sat1 = tanhApprox(v1 * 0.40) * 2.5
         this.lad3[0] = 2 * sat1 - ic1
         this.lad3[1] = 2 * v2 - ic2
         out = sat1 * 1.05
+        // DSP 9M: drive-coupled 1-pole HF rolloff (batch-9m-isol-hw / batch-9j-bp3-hw) tames
+        // preDrive broadband clipping shelf above ~3.5 kHz while keeping d=0 exact and
+        // sat1=0.40 raising H7/H8 and bp3_r960_d0_c515 headroom without overload.
+        if (d > 0.003) {
+          const fLp = clamp(10000 * Math.pow(0.18, d), 1400, sr * 0.43)
+          const aLp = 1 - Math.exp(-TWO_PI * fLp / sr)
+          this.bp8Lp += (out - this.bp8Lp) * aLp
+          out = this.bp8Lp
+        } else {
+          this.bp8Lp = out
+        }
       } else {
         // DSP 8Y HP 3-Ler calibrated on batch-8y-hw (cut/res/drive/keytrack saw probes):
         // hardware cutoff multiplier has a low-cut deadzone below cn~0.31 and rises through
@@ -1522,16 +1619,29 @@ class SVF {
     // (LP-BP-HP, cutoff=0 / <=20.5 Hz, res=0, morph=1024 HP), HW bypasses F2 completely;
     // running a 2-pole HPF at 20 Hz skewed Init C3 H2 phase from -96.7° to -121.6° and
     // crest |min/max| from 1.15 to 1.87 (dcBlock alone matches HW at -97.4° / 1.10).
-    if (type === 0 && freqHz <= 20.5 && r < 0.005 && mRaw >= 0.995) {
+    // DSP 9N: symmetric Open-LP bypass (cut=1024 / >=sr*0.43*0.995, res=0, morph=0 LP) verified
+    // on batch-9n step0_core where F2 at 15.93 kHz caused -22.7 dB rolloff @ 20.3 kHz.
+    if (type === 0 && r < 0.005 && ((freqHz <= 20.5 && mRaw >= 0.995) || (freqHz >= Math.min(20000, sr * 0.43) * 0.995 && mRaw <= 0.005))) {
       return Number.isFinite(x) ? clamp(x, -4, 4) : 0
     }
-    // Batch 8B-W3: hardware LP-BP-HP (type 0) never reaches pure LP/HP; its morph span is
-    // compressed to [0.204, 0.796] (retaining a quadrature BP component at the endpoints),
-    // fitted globally over filter-hw flt_f2_0_0000..1024 with unity-normalized endpoints.
-    // Taper the compression to zero at the fully-open default (fc<=40 Hz) so unused F2 stays transparent.
+    // Batch 8B-W3: hardware LP-BP-HP (type 0) retains a quadrature BP component at mid/low cutoffs
+    // ([0.204, 0.796], fitted over filter-hw flt_f2_0_0000..1024 at cut=512 / 632.5 Hz).
+    // DSP 9L/9N: smoothly transition across 2..6 kHz (and taper off above r=0.25) from the
+    // mid-cutoff model to the 3-way (LP, BP, HP) law fitted on batch-9l-f2morph-hw (m=0/512/1024)
+    // and batch-9n sub_s2_f2_only (m=453, cut=888 / 7.78 kHz, res=0): m=0.5 keeps flat HF
+    // (~-1.2 dB) and m=1.0 reaches ~+6 dB HP gain matching genuine HW.
     let m = mRaw
+    let hiW = 0
     if (type === 0 && freqHz > 40) {
-      const compW = freqHz >= 140 ? 1 : (freqHz - 40) / 100
+      const compLo = freqHz >= 140 ? 1 : (freqHz - 40) / 100
+      let compHi = 1
+      if (freqHz > 2000) {
+        const u = clamp((freqHz - 2000) / 4000, 0, 1)
+        const ss = u * u * (3 - 2 * u)
+        compHi = 1 - ss
+        hiW = ss * (1 - clamp(r / 0.25, 0, 1))
+      }
+      const compW = compLo * compHi
       m = mRaw + (0.204 + 0.592 * mRaw - mRaw) * compW
     }
     const k = type === 1 ? clamp(1.50 - 1.75 * r, 0.12, 2.0) : clamp(1.85 - 3.40 * r, 0.10, 2.0)
@@ -1567,6 +1677,22 @@ class SVF {
         const c = Math.cos(th), s = Math.sin(th)
         out = (mid * c + hp * s) / Math.max(c, s)
       }
+    }
+    if (hiW > 0 && type === 0) {
+      let cL, cB, cH
+      if (mRaw < 0.5) {
+        const t = mRaw * 2
+        cL = 1.05 * (1 - t)
+        cB = 0.95 + (1.35 - 0.95) * t
+        cH = 0.25 + (0.85 - 0.25) * t
+      } else {
+        const t = (mRaw - 0.5) * 2
+        cL = 0
+        cB = 1.35 * (1 - t)
+        cH = 0.85 + (2.00 - 0.85) * t
+      }
+      const hiOut = cL * lp + cB * bp + cH * hp
+      out = out + (hiOut - out) * hiW
     }
     if (!Number.isFinite(out)) {
       this.reset()
@@ -3022,7 +3148,8 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       else if (maxHarm < 128) lvl = 2
       else lvl = 1
     }
-    let out = hermite512(levels[lvl], p)
+    const tbl = levels[lvl]
+    let out = tbl.length === MIP_N_HI ? hermiteN(tbl, MIP_N_HI, p) : hermite512(tbl, p)
     out *= WAVE_GAIN[w]
     return out
   }
@@ -4392,11 +4519,15 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       }
 
       v.ctrlRingDepthT = clamp(snap.rDepthBase + (m.ringmoddepth || 0), 0, 1)
-      v.ctrlMixT[0] = clamp(snap.mix1 + (m.mixerosc1vol || 0), 0, 1.5)
-      v.ctrlMixT[1] = clamp(snap.mix2 + (m.mixerosc2vol || 0), 0, 1.5)
-      v.ctrlMixT[2] = clamp(snap.mix3 + (m.mixerosc3vol || 0), 0, 1.5)
-      v.ctrlMixT[3] = clamp(snap.mixN + (m.mixernoisevol || 0), 0, 1.5)
-      v.ctrlMixT[4] = clamp(snap.mixR + (m.mixerringmodvol || 0), 0, 1.5)
+      // DSP 9M: mixer channel level follows quadratic taper v^2 on [0, 1] (batch-9m-isol-hw
+      // mix_v256/512/768/1024: -24.15/-12.10/-5.06/0.00 dB vs v^2 = -24.08/-12.04/-5.00/0.00 dB;
+      // env3_mm2_dec14_c64 matches HW to 0.2-1.6 dB while env2_amp_dec14_c64 stays exact).
+      // Above unity (modulation boost), continue linearly to avoid 1.5^2 = 2.25 overload.
+      const mv0 = clamp(snap.mix1 + (m.mixerosc1vol || 0), 0, 1.5); v.ctrlMixT[0] = mv0 <= 1 ? mv0 * mv0 : mv0
+      const mv1 = clamp(snap.mix2 + (m.mixerosc2vol || 0), 0, 1.5); v.ctrlMixT[1] = mv1 <= 1 ? mv1 * mv1 : mv1
+      const mv2 = clamp(snap.mix3 + (m.mixerosc3vol || 0), 0, 1.5); v.ctrlMixT[2] = mv2 <= 1 ? mv2 * mv2 : mv2
+      const mv3 = clamp(snap.mixN + (m.mixernoisevol || 0), 0, 1.5); v.ctrlMixT[3] = mv3 <= 1 ? mv3 * mv3 : mv3
+      const mv4 = clamp(snap.mixR + (m.mixerringmodvol || 0), 0, 1.5); v.ctrlMixT[4] = mv4 <= 1 ? mv4 * mv4 : mv4
       if (snap.hasMixerPan) {
         // DSP 9A step 1: HW batch-8z-wavstack-hw pan probes verified Macro/MM -> Osc Pan
         // modulation scale is 2.0x (val +0.25 == knob +0.50) and the Mixer Pan Law is 0 dB
@@ -4692,13 +4823,9 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
         v.mutSyncLast[mIdx - 1] = Number.isFinite(mut) ? mut : 0
         v.mutSyncCorr[mIdx - 1] = corr
       }
-      // Hardware sync path rolls off above ~10 kHz (4-pole lowpass ~12 kHz) and has a tiny carrier bleed
-      {
-        const lpBase = (mIdx - 1) * 4
-        svfRun(mut, 12000, 1.8478, this.sr, v.mutSyncLp, lpBase)
-        svfRun(_svfOut.lp, 12000, 0.7654, this.sr, v.mutSyncLp, lpBase + 2)
-        mut = _svfOut.lp + raw * 0.0006
-      }
+      // DSP 9K P1: removed hardcoded 4-pole 12 kHz brickwall lowpass (cut 16-22 kHz by -28 dB on
+      // batch-9k Osc Sync probes and -23.6 dB on mutant-hw m_sync_sin_*). Keep tiny carrier bleed.
+      mut = mut + raw * 0.0006
       v.mutPrev[mIdx - 1] = mut
     } else if (mode === 3) {
       // PW-Orig: duty-cycle window + HW high-frequency rolloff (DSP 9A step 2)
@@ -5713,10 +5840,13 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
       outL = oL
       outR = oR
     } else {
-      const dry = type === 9
+      // DSP 9M: Chorus (type === 1) shares Distortion's HW-calibrated dry taper and uses
+      // quadratic wetEff = wet^2 (batch-9m-isol-hw chorus_wet325_nom7: S/M -28.1 vs HW -28.2 dB,
+      // corr 0.9970 vs HW 0.9974; wet=1.0 stays bit-exact for Batch 6L l_c082_chorus_sine).
+      const dry = type === 9 || type === 1
         ? Math.pow(Math.max(0, Math.cos(wet * Math.PI * 0.5)), 0.72)
         : (1 - wet)
-      const wetEff = type === 9 ? Math.pow(wet, 2.148) : wet
+      const wetEff = type === 9 ? Math.pow(wet, 2.148) : (type === 1 ? wet * wet : wet)
       outL = inL * dry + oL * wetEff
       outR = inR * dry + oR * wetEff
     }
@@ -5745,7 +5875,9 @@ class HydrasynthProcessor extends AudioWorkletProcessor {
     const useF2Serial = routing < 0.999
     // Batch 8F (verified on real HW B082 A/B): mixer*filterratio always splits each channel
     // between F1 (1-fr) and F2 (fr) even in Series mode (routing=0).
-    const useF2Par = snap.fr1 > 0.001 || snap.fr2 > 0.001 || snap.fr3 > 0.001 || snap.frN > 0.001 || snap.frR > 0.001
+    // DSP 9K P0: in Parallel mode (routing=1) with all filterratio=0 (e.g. solo F1 / diag-12 A057),
+    // stay on the parallel path instead of silently falling back to Series F1 -> F2.
+    const useF2Par = routing >= 0.999 || snap.fr1 > 0.001 || snap.fr2 > 0.001 || snap.fr3 > 0.001 || snap.frN > 0.001 || snap.frR > 0.001
 
     const dlyWet = clamp(snap.dlyWetBase + (gm.delaywet || 0), 0, 1)
     const dlyType = snap.dlyType
